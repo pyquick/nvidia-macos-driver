@@ -2471,7 +2471,7 @@ fn load_stage_in_attribute(
     let offset_words = ctx.const_uint(attribute.offset / 4);
     let first = emit(ctx, loads, Op::IAdd, uint_ty, vec![Operand::IdRef(scaled), Operand::IdRef(offset_words)]);
 
-    let word_count = attribute.format.bytes() / 4;
+    let word_count = (attribute.format.bytes() + 3) / 4;
     let ptr_ty = ctx.ty_ptr(StorageClass::StorageBuffer, uint_ty);
     let zero = ctx.const_uint(0);
     let mut words = Vec::new();
@@ -2489,15 +2489,17 @@ fn load_stage_in_attribute(
     let (element_ty, lanes) = scalar_or_vector_component_live(ctx, value_ty)
         .ok_or_else(|| format!("kernel stage_in attribute {} has a parameter type that is not a scalar or vector", attribute.attribute))?;
     let float_ty = ctx.ty_float();
-    let want_float = element_ty == float_ty;
+    let half_ty = ctx.ty_half();
+    let want_float = element_ty == float_ty || element_ty == half_ty;
     let int_class = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4 | F::UInt | F::UInt2 | F::UInt3 | F::UInt4);
     let signed_format = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4);
-    if int_class == want_float {
+    let ushort3 = attribute.format == F::UShort3;
+    if !ushort3 && int_class != !want_float {
         return Err(format!(
             "kernel stage_in attribute {} is {:?} but the shader takes {}",
             attribute.attribute,
             attribute.format,
-            if want_float { "floats" } else { "integers" }
+            if want_float { "floating-point" } else { "integers" }
         ));
     }
     let mut components: Vec<Word> = Vec::new();
@@ -2523,7 +2525,7 @@ fn load_stage_in_attribute(
                 }
             }
         }
-        F::Half2 | F::Half4 => {
+        F::Half2 | F::Half3 | F::Half4 => {
             let v2 = ctx.ty_vecf(2);
             let ext = ctx.glsl();
             for w in &words {
@@ -2535,6 +2537,30 @@ fn load_stage_in_attribute(
                 for lane in 0..2 {
                     components.push(emit(ctx, loads, Op::CompositeExtract, float_ty, vec![Operand::IdRef(pair), Operand::LiteralBit32(lane)]));
                 }
+            }
+        }
+        F::UShort3 => {
+            // Three little-endian u16 values in two 32-bit words (w0.lo, w0.hi, w1.lo); stride 8 leaves padding.
+            let mask = ctx.const_uint(0xffff);
+            let shift = ctx.const_uint(16);
+            let hi_word = emit(ctx, loads, Op::ShiftRightLogical, uint_ty, vec![Operand::IdRef(words[0]), Operand::IdRef(shift)]);
+            let raw = [
+                emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(words[0]), Operand::IdRef(mask)]),
+                emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(hi_word), Operand::IdRef(mask)]),
+                emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(words[1]), Operand::IdRef(mask)]),
+            ];
+            let sint_ty = ctx.ty_sint();
+            for r in raw {
+                let v = if want_float {
+                    emit(ctx, loads, Op::ConvertUToF, float_ty, vec![Operand::IdRef(r)])
+                } else if element_ty == uint_ty {
+                    r
+                } else if element_ty == sint_ty {
+                    emit(ctx, loads, Op::Bitcast, sint_ty, vec![Operand::IdRef(r)])
+                } else {
+                    emit(ctx, loads, Op::UConvert, element_ty, vec![Operand::IdRef(r)])
+                };
+                components.push(v);
             }
         }
         F::UChar4Normalized => {
@@ -2557,6 +2583,13 @@ fn load_stage_in_attribute(
         components.push(constant);
     }
     components.truncate(wanted);
+    if want_float && element_ty != float_ty {
+        // The format unpacked to float components; a half parameter takes them converted (Half2/3/4 attributes
+        // on a half-typed [[stage_in]] member).
+        for c in components.iter_mut() {
+            *c = emit(ctx, loads, Op::FConvert, element_ty, vec![Operand::IdRef(*c)]);
+        }
+    }
     if lanes.is_none() {
         return Ok(components[0]);
     }

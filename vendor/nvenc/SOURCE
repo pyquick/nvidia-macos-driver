@@ -4,6 +4,14 @@ Imported: src/ and vt/ and LICENSE. Left out: the upstream tools, trace interpos
 documentation (about 100 MB), none of which the library needs.
 
 Changes made here, in this order of importance:
+  vt/nvencvt_dec.c  set_output(): the decoder's own pixel buffer pool carries kCVPixelBufferIOSurfacePropertiesKey when
+                 the client names no IOSurface flavour of its own. Chrome's GPU process asks for the pixel format only, and
+                 a pool built from exactly those attributes produced buffers with no IOSurface behind them; Chromium's
+                 SharedImage CHECKs for one on every decoded AV1/HEVC frame and exits the GPU process, which is how Chrome
+                 lost hardware acceleration while a video played (tools/test_nvencvt_iosurface.py measures it).
+                 output_buffer() also refuses such a buffer and falls back to the session's pool, so no client can be
+                 handed one. A client that names a flavour (ffmpeg, mpv: OpenGL texture; MediaToolbox: CoreAnimation) is
+                 left as it was.
   vt/nvencvt.c   NVEncVT_RegisterDecoders(): registers only the decoders, for the decode service (appended before
                  load_conf).
                  EnableLowLatencyRateControl: declared as a selection property of the H.264 and HEVC encoders, accepted by

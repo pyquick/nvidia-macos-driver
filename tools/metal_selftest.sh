@@ -14,7 +14,7 @@ unset NM_TEST_PLUGIN
 HERE=$(cd "$(dirname "$0")" && pwd)
 TOOLS=${SELFTEST_TOOLS:-$HERE}
 CC=${CC:-clang}
-LIBS="-framework Metal -framework Foundation -framework IOSurface -framework CoreVideo -framework IOKit -framework CoreFoundation -framework VideoToolbox -framework CoreMedia"
+LIBS="-framework Metal -framework Foundation -framework IOSurface -framework CoreVideo -framework IOKit -framework CoreFoundation -framework VideoToolbox -framework CoreMedia -framework QuartzCore -framework CoreGraphics"
 
 # name | source in tools/ | arguments | seconds allowed
 CHECKS=(
@@ -32,6 +32,8 @@ CHECKS=(
 "surface-wrappers rgba8|bench_surface_wrappers.m||120"
 "surface-wrappers nv12|bench_surface_wrappers_nv12.m||120"
 "host-copy texture|bench_host_copy_texture.m||120"
+"mip-autofill|mip_probe.m||120"
+"spotlight-icons|repro_f16_trilinear.m||180"
 "pipeline-build|bench_pipeline_build.m||300"
 "vt-transfer 4032x3024 to 1024x768|bench_vt_transfer.m|4032 3024 1024 768 20|300"
 "vt-transfer 1920x1080 to 960x540|bench_vt_transfer.m|1920 1080 960 540 20|300"

@@ -160,6 +160,7 @@ typedef struct {
     int nalLen, w, h;
     OSType pf;                      // output pixel format (VP9: depends on the bit depth)
     CVPixelBufferPoolRef ownPool;   // our own pool, made with the client's destination attributes (see set_output)
+    bool ownPoolSurface;            // that pool asks for an IOSurface, so its buffers must carry one (see output_buffer)
     CFDictionaryRef colour;         // colour attachments for the output (from the format description)
     unsigned frames, errors;
     double tIn, tEngine, tPool, tCopy, tEmit, tOut, tLast;   // ms: inside decodeFrame, engine wait, pool, untile, emit; between calls
@@ -599,7 +600,7 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
         CFRelease(attrs); attrs = m;
     }
     st = VTDecoderSessionSetPixelBufferAttributes(session, attrs);
-    CFRelease(attrs); CFRelease(ios); CFRelease(npf); CFRelease(nw); CFRelease(nh);
+    CFRelease(attrs); CFRelease(npf); CFRelease(nw); CFRelease(nh);   // ios is released after the pool below uses it
     // Our own pool, made with the client's destination attributes verbatim (PR #1). A client that asks for an
     // OpenGL-compatible buffer (ffmpeg, mpv: kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey) cannot have one on
     // this system: CVPixelBufferIsCompatibleWithAttributes answers 0 for every buffer, even one made with those very
@@ -610,6 +611,7 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
     // its size, if it names one, is the picture's; anything else (BGRA, 8-bit for a 10-bit stream, a scaled size) keeps
     // the session's pool and VideoToolbox's conversion. NVDEC_NOOWNPOOL=1 leaves it out. (T8.07 measured the transfer.)
     if (s->ownPool) { CVPixelBufferPoolRelease(s->ownPool); s->ownPool = NULL; }
+    s->ownPoolSurface = false;
     if (dst && !getenv("NVDEC_NOOWNPOOL")) {
         int dw = s->w, dh = s->h; CFNumberRef x;
         if ((x = CFDictionaryGetValue(dst, kCVPixelBufferWidthKey)) && CFGetTypeID(x) == CFNumberGetTypeID()) CFNumberGetValue(x, kCFNumberIntType, &dw);
@@ -620,14 +622,26 @@ static OSStatus set_output(DState *s, VTVideoDecoderSession session, CMVideoForm
             CFNumberRef w2 = CFNumberCreate(NULL, kCFNumberIntType, &s->w), h2 = CFNumberCreate(NULL, kCFNumberIntType, &s->h);
             CFDictionarySetValue(m, kCVPixelBufferWidthKey, w2); CFDictionarySetValue(m, kCVPixelBufferHeightKey, h2);
             CFRelease(w2); CFRelease(h2);
+            // A client that names only the pixel format (Chrome's GPU process does) otherwise gets a pool whose buffers
+            // have no IOSurface behind them, and Chromium's SharedImage CHECKs for one on every decoded AV1/HEVC frame
+            // and exits its GPU process. The session's attributes get this key a few lines above; the pool needs the
+            // same one. A client that names an IOSurface flavour of its own (ffmpeg, mpv: OpenGL texture; MediaToolbox:
+            // CoreAnimation) is left exactly as it is, so their behaviour does not change.
+            const bool namedFlavour = CFDictionaryContainsKey(m, kCVPixelBufferIOSurfaceOpenGLTextureCompatibilityKey) ||
+                                      CFDictionaryContainsKey(m, kCVPixelBufferIOSurfaceCoreAnimationCompatibilityKey);
+            if (!namedFlavour && !CFDictionaryContainsKey(m, kCVPixelBufferIOSurfacePropertiesKey))
+                CFDictionarySetValue(m, kCVPixelBufferIOSurfacePropertiesKey, ios);
+            s->ownPoolSurface = CFDictionaryContainsKey(m, kCVPixelBufferIOSurfacePropertiesKey);
             CVPixelBufferPoolRef pool = NULL;
             if (CVPixelBufferPoolCreate(kCFAllocatorDefault, NULL, m, &pool) == kCVReturnSuccess && pool) s->ownPool = pool;
-            else if (pool) CVPixelBufferPoolRelease(pool);
+            else { s->ownPoolSurface = false; if (pool) CVPixelBufferPoolRelease(pool); }
             CFRelease(m);
         }
-        DLOG("  our own pool: %s", s->ownPool ? "yes (the client's destination attributes)" : fits ? "no (CVPixelBufferPoolCreate failed)"
-                                    : "no (the client's format or size is not the picture's: the session's pool, VideoToolbox converts)");
+        DLOG("  our own pool: %s%s", s->ownPool ? "yes (the client's destination attributes)" : fits ? "no (CVPixelBufferPoolCreate failed)"
+                                    : "no (the client's format or size is not the picture's: the session's pool, VideoToolbox converts)",
+             s->ownPool ? (s->ownPoolSurface ? ", IOSurface" : ", the client's own IOSurface flavour, no IOSurface added") : "");
     }
+    CFRelease(ios);
     if (dst) CFRelease(dst);
     CFMutableDictionaryRef col = CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);
     // colour description and HDR metadata from the format description (the extension keys are the attachment keys), as
@@ -654,7 +668,23 @@ static OSStatus output_buffer(DState *s, unsigned w, unsigned h, CVPixelBufferRe
         set_output(s, s->session, s->fmt, s->pf, s->pf == kCVPixelFormatType_420YpCbCr8BiPlanarFullRange || s->pf == kCVPixelFormatType_420YpCbCr10BiPlanarFullRange);
     }
     CVPixelBufferPoolRef pool = s->ownPool ? s->ownPool : VTDecoderSessionGetPixelBufferPool(s->session);
-    if (pool && (int)w == s->w && (int)h == s->h) return CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
+    if (pool && (int)w == s->w && (int)h == s->h) {
+        const OSStatus r = CVPixelBufferPoolCreatePixelBuffer(NULL, pool, pb);
+        // Never hand a client a frame with no IOSurface when the pool promised one: Chromium's SharedImage requires it
+        // and CHECKs it, and the client cannot ask for a replacement. If the pool produced one anyway (an attribute
+        // combination nobody foresaw), drop that pool for good and let the session's pool serve every later frame. A
+        // pool the client built around its own flavour (OpenGL texture) never had an IOSurface and keeps working as it
+        // always did, at the full rate.
+        if (!r && s->ownPool && s->ownPoolSurface && *pb && !CVPixelBufferGetIOSurface(*pb)) {
+            DLOG("own pool buffer has no IOSurface: dropping the pool, the session's pool takes over");
+            CVPixelBufferRelease(*pb); *pb = NULL;
+            CVPixelBufferPoolRelease(s->ownPool); s->ownPool = NULL;
+            s->ownPoolSurface = false;
+            CVPixelBufferPoolRef sp = VTDecoderSessionGetPixelBufferPool(s->session);
+            return sp ? CVPixelBufferPoolCreatePixelBuffer(NULL, sp, pb) : kVTVideoDecoderMalfunctionErr;
+        }
+        return r;
+    }
     CFDictionaryRef pa = pool ? CVPixelBufferPoolGetPixelBufferAttributes(pool) : NULL;
     CFMutableDictionaryRef a = pa ? CFDictionaryCreateMutableCopy(NULL, 0, pa)
                                   : CFDictionaryCreateMutable(NULL, 0, &kCFTypeDictionaryKeyCallBacks, &kCFTypeDictionaryValueCallBacks);

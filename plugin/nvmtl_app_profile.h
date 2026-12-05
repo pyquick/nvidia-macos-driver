@@ -88,7 +88,43 @@ static const nvmtl_app_knob nvmtl_cp2077_knobs[] = {
     { "NVMTL_WS_RT_GATE_MB", "6200" },
 };
 
+/* These three settings were validated together for Geekbench's compute workloads. Keep the desktop's defaults. */
+static const nvmtl_app_knob nvmtl_geekbench7_knobs[] = {
+    { "METAL2VULKAN_CONVERGE_LOOP_EXIT", "1" },
+    { "NVMTL_SYNC_IMPORT_FREE", "large" },
+    { "NVRM_610_BOOST", "hold" },
+};
+
+/* AvatarKit's hosts: the user-picture picker's three view services, the Settings process that presents the picker, and
+   loginwindow's animated Memoji.
+
+   Image grace: VFX builds the picker's compositor (makeup, diffuse, emission, self-illumination) as 1024x1024 textures
+   per frame and releases them while the frames that sampled them are still in flight. Freed at once, their memory was
+   reused under the GPU: the channel faulted (FAULT_PTE) and the preview froze or showed collapsed geometry. Image grace
+   keeps a released image's memory until the submits in flight at its death complete (a few frames); it changes no
+   rendering decision, so it costs no frame rate.
+
+   Compute robustness: separately, a VFX compute kernel in the OpenSubdiv chain (the picker's head mesh is refined by
+   OSD compute passes every frame) read past the end of a buffer and faulted the channel the same way (an unmapped VA,
+   FAULT_PTE at an address no allocation covers). With compute bounds-checked (NVMTL_COMPUTE_ROBUST=1) that read is
+   clamped and the fault does not happen: eight of eight headless probe runs rendered the expression with no FAULTED
+   line, against five of eight without it. Dropping bounds checks is the driver default because guarded compute stores
+   cost real time in games (nvmtl_vk.c records the GB7 measurements); the picker runs a few compute kernels per frame on
+   a small mesh, so the cost here is not measurable, and a faulted channel in a system process is not acceptable. */
+static const nvmtl_app_knob nvmtl_avatarui_knobs[] = {
+    { "NVMTL_IMAGE_GRACE", "1" },
+    { "NVMTL_COMPUTE_ROBUST", "1" },
+};
+#define NVMTL_AVATARUI_PROFILE(exe, bundle) \
+    { exe, bundle, nvmtl_avatarui_knobs, sizeof nvmtl_avatarui_knobs / sizeof nvmtl_avatarui_knobs[0], 0, 0, NULL, 0, NULL, NULL, 0 }
+
 static const nvmtl_app_profile nvmtl_app_profiles[] = {
+    { .exe = "Geekbench 7", .bundle_prefix = "com.primatelabs.parkdale",
+      .knobs = nvmtl_geekbench7_knobs, .nknobs = sizeof nvmtl_geekbench7_knobs / sizeof nvmtl_geekbench7_knobs[0] },
+    { .exe = "geekbench_avx2", .bundle_prefix = "com.primatelabs.parkdale",
+      .knobs = nvmtl_geekbench7_knobs, .nknobs = sizeof nvmtl_geekbench7_knobs / sizeof nvmtl_geekbench7_knobs[0] },
+    { .exe = "geekbench7", .bundle_prefix = "com.primatelabs.parkdale",
+      .knobs = nvmtl_geekbench7_knobs, .nknobs = sizeof nvmtl_geekbench7_knobs / sizeof nvmtl_geekbench7_knobs[0] },
     /* Steam, GOG and App Store builds all carry an identifier under com.cdprojektred.cyberpunk. */
     { "Cyberpunk2077", "com.cdprojektred.cyberpunk", nvmtl_cp2077_knobs, sizeof nvmtl_cp2077_knobs / sizeof nvmtl_cp2077_knobs[0],
       NVMTL_CP2077_SHADER_FROM, NVMTL_CP2077_SHADER_TO, nvmtl_cp2077_shader_patch,
@@ -98,6 +134,11 @@ static const nvmtl_app_profile nvmtl_app_profiles[] = {
          The driver provides frame generation on macOS 15 and 26, so the game is told 27.0.0. */
       "27.0.0",
       nvmtl_cp2077_hwrt_optin, sizeof nvmtl_cp2077_hwrt_optin / sizeof nvmtl_cp2077_hwrt_optin[0] },
+    NVMTL_AVATARUI_PROFILE("AvatarPickerMemojiPicker", "com.apple.AvatarUI"),
+    NVMTL_AVATARUI_PROFILE("AvatarPickerMemojiEditor", "com.apple.AvatarUI"),
+    NVMTL_AVATARUI_PROFILE("AvatarPickerPosePicker", "com.apple.AvatarUI"),
+    NVMTL_AVATARUI_PROFILE("System Settings", "com.apple.systempreferences"),
+    NVMTL_AVATARUI_PROFILE("loginwindow", "com.apple.loginwindow"),
 };
 
 /* The profile for this process, or NULL. Both must hold: the executable name matches exactly (a helper, a renamed copy,
@@ -112,6 +153,22 @@ static inline const nvmtl_app_profile *nvmtl_app_profile_for(const char *exe, co
         if (!strcmp(p->exe, exe) && !strncmp(bundle_id, p->bundle_prefix, strlen(p->bundle_prefix))) return p;
     }
     return NULL;
+}
+
+/* CFBundleGetMainBundle does not identify a CLI in Contents/Resources. Its canonical executable path still identifies
+   the containing application. Callers supply the kernel's executable path, never argv[0]. */
+static inline int nvmtl_app_bundle_path(const char *executable, char *out, size_t cap)
+{
+    if (!executable || executable[0] != '/') return 0;
+    const char *base = strrchr(executable, '/');
+    const char suffix[] = ".app/Contents/Resources";
+    const size_t len = base ? (size_t)(base - executable) : 0;
+    if (!base || !base[1] || len < sizeof suffix - 1
+        || memcmp(base - (sizeof suffix - 1), suffix, sizeof suffix - 1)) return 0;
+    const size_t root = len - strlen("/Contents/Resources");
+    if (root + 1 > cap) return 0;
+    memcpy(out, executable, root); out[root] = 0;
+    return 1;
 }
 
 /* "major[.minor[.patch]]" into v; 1 when the major is a plausible macOS version (14..99). */

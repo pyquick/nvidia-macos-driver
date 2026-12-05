@@ -143,11 +143,12 @@ static int nvmtl_xlate_ready(void) {
         strlcpy(gXlateBuildTag, gXlateTag, sizeof gXlateBuildTag);
         // Each mode below changes the SPIR-V a module translates to, so a cache entry written in one mode must never be
         // served in another: unrolled AIR, canonical pointers, argument-buffer samplers, and the two translator switches
-        // an application profile sets.
-        { const char *as = getenv("NVMTL_ARGBUF_SAMPLERS");
+        // an application profile sets, and loop exit normalization.
+        { const char *as = getenv("NVMTL_ARGBUF_SAMPLERS"), *le = getenv("METAL2VULKAN_CONVERGE_LOOP_EXIT");
           if (h && !nvmtl_spvcache_mode_tag(gXlateTag, sizeof gXlateTag, gXlateBuildTag, !getenv("NVMTL_NO_AIR_UNROLL"),
                                        getenv("NVMTL_CANONICAL_POINTERS") != NULL, as && !strcmp(as, "1"),
-                                       getenv("NVMTL_NO_PTR_PHI_LOAD") != NULL, getenv("NVMTL_NO_PIXEL_HW_FILTER") != NULL)) {
+                                       getenv("NVMTL_NO_PTR_PHI_LOAD") != NULL, getenv("NVMTL_NO_PIXEL_HW_FILTER") != NULL,
+                                       le && !strcmp(le, "1"))) {
               // A tag that cannot name every mode cannot keep the modes apart: no cache entry is read or written.
               strlcpy(gXlateTag, "untagged", sizeof gXlateTag);
               nvlog("translate: cache tag does not fit - the shader cache is OFF in this process");
@@ -2771,6 +2772,48 @@ static NSString *nvmtl_stage_in_words(MTLStageInputOutputDescriptor *sd, NSMutab
     return nil;
 }
 
+// Diagnostic: the refused layout in the form VFX/AvatarKit logs, with raw MTLAttributeFormat/MTLStepFunction values.
+static NSString *nvmtl_stage_in_dump(MTLStageInputOutputDescriptor *sd) {
+    NSMutableString *s = [NSMutableString string];
+    uint32_t bufs[31]; uint32_t nb = 0;
+    for (NSUInteger i = 0; i < 16; i++) {
+        MTLAttributeDescriptor *at = [sd.attributes objectAtIndexedSubscript:i];
+        if (at.format == MTLAttributeFormatInvalid) continue;
+        [s appendFormat:@"a%lu{b%lu,o%lu,f%lu} ", (unsigned long)i, (unsigned long)at.bufferIndex,
+         (unsigned long)at.offset, (unsigned long)at.format];
+        BOOL seen = NO; for (uint32_t k = 0; k < nb; k++) if (bufs[k] == at.bufferIndex) seen = YES;
+        if (!seen && nb < 31) bufs[nb++] = (uint32_t)at.bufferIndex;
+    }
+    for (uint32_t k = 0; k < nb; k++) {
+        MTLBufferLayoutDescriptor *ly = [sd.layouts objectAtIndexedSubscript:bufs[k]];
+        [s appendFormat:@"L%u{stride%lu,step%lu,rate%lu} ", bufs[k], (unsigned long)ly.stride,
+         (unsigned long)ly.stepFunction, (unsigned long)ly.stepRate];
+    }
+    return s;
+}
+
+// Files the app's own sandbox lets it write: its temp/caches (the appex container) and /tmp for unsandboxed callers.
+static void nvmtl_stage_in_record(MTLStageInputOutputDescriptor *sd, NSString *note)
+{
+    NSString *dump = nvmtl_stage_in_dump(sd);
+    NSString *line = [NSString stringWithFormat:@"%@ pid %d %@: %@\n",
+                      [[NSProcessInfo processInfo] processName], (int)getpid(), note, dump];
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    const char *t = getenv("TMPDIR");
+    if (t && *t) [dirs addObject:@(t)];
+    NSString *td = NSTemporaryDirectory(); if (td.length) [dirs addObject:td];
+    NSString *home = NSHomeDirectory();
+    if (home.length) [dirs addObject:[home stringByAppendingPathComponent:@"Library/Caches"]];
+    [dirs addObject:@"/tmp"];
+    NSString *file = [NSString stringWithFormat:@"nvmtl-stagein-%d.txt", (int)getpid()];
+    for (NSString *d in dirs) {
+        NSString *path = [d stringByAppendingPathComponent:file];
+        FILE *f = fopen(path.fileSystemRepresentation, "a");
+        if (!f) continue;
+        fputs(line.UTF8String, f); fclose(f);
+    }
+}
+
 NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutputDescriptor *sd, NSError **err)
 {
     if (err) *err = nil;
@@ -2778,6 +2821,8 @@ NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutput
     if (!fn->_air.length || fn->_needsLink) return fn;     // linked kernels were translated by the linker; not carried here
     NSMutableData *words = [NSMutableData new];
     NSString *bad = nvmtl_stage_in_words(sd, words);
+    nvmtl_stage_in_record(sd, [NSString stringWithFormat:@"fn %@ bad %@ words %lu", fn->_fname ?: @"?",
+                               bad ?: @"-", (unsigned long)(words.length / 4)]);
     if (bad) { if (err) *err = nvmtl_stagein_err([NSString stringWithFormat:@"compute stage-in: %@", bad]); return nil; }
     if (!words.length) return fn;
     if (!nvmtl_xlate_ready() || !xlate_stagein) {
@@ -2790,7 +2835,10 @@ NVMTLFunction *nvmtl_kernel_with_stage_in(NVMTLFunction *fn, MTLStageInputOutput
     @synchronized (memo) { spirv = memo[key]; }
     if (!spirv) {
         if (!xlate_stagein(words.bytes, (uint32_t)(words.length / 4))) {
-            if (err) *err = nvmtl_stagein_err(@"compute stage-in: the translator refused the stage-input layout (a format, step function or count it does not carry)");
+            NSString *dump = nvmtl_stage_in_dump(sd);
+            // The NSError text is redacted by unified logging (<private>); the layout goes to the driver's own syslog line.
+            nvlog("compute stage-in: refused layout [%s]", dump.UTF8String);
+            if (err) *err = nvmtl_stagein_err([NSString stringWithFormat:@"compute stage-in: the translator refused the stage-input layout [%@]", dump]);
             return nil;
         }
         NSString *why = nil;

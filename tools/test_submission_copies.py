@@ -16,7 +16,7 @@ advance = events[events.index('- (BOOL)nvmtlAdvancePart'):events.index('- (void)
 ws = events[events.index('static const void *const nvmtl_ws_marks_key'):events.index('static void nvmtl_surface_finish_writes(')]
 objects = (root / 'plugin/NVMTLObjects.m').read_text()
 start = objects.index('static os_unfair_lock gSwcLock = OS_UNFAIR_LOCK_INIT;')   # the shared-VRAM working copy and the sync routines that use it
-sync = objects[start:]
+sync = objects[start:objects.index('static void nvmtl_buffer_publish_host', start)]
 fixture = r'''
 #import <Foundation/Foundation.h>
 #import <Metal/Metal.h>
@@ -60,6 +60,9 @@ static BOOL nvmtl_ws_kernel_waits(void){return wsKernelWaits;}
 static uint32_t nvmtl_vk_surface_gpu_mark(uint32_t sid,int pending){if(events)[events addObject:[NSString stringWithFormat:@"m%u:%d",sid,pending]];return 0;}
 static int nvmtl_vk_accel_surface_wait(void){return getenv("KERNEL_HALF")&&!strcmp(getenv("KERNEL_HALF"),"1");}
 static void nvtrace(const char *f,...){(void)f;}
+static const void *const nvmtl_host_pubs_key = &nvmtl_host_pubs_key;
+static int nvmtl_owned_host_shadow_buf(NVMTLBuffer *b) { (void)b; return 0; }
+static void nvmtl_part_publish_host(id part) { (void)part; }
 '''
 checks = r'''
 int main(void) { @autoreleasepool {

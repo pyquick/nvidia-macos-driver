@@ -24,6 +24,12 @@ Link NVRM against the resulting `libnvkms.a`, not the original archive. The scri
 
 `620-yuv420-hw.patch` applies to `kapi/src/nvkms-kapi.c` of NVIDIA 620.70.06 with the patches above already applied. HDMI 4K60 that RGB 4:4:4 cannot carry (a DisplayPort-to-HDMI adapter, or a TMDS link limited to HDMI 1.4 rates) was refused by NVKMS, so such a display stayed at 4K30. A mode refused as RGB is now listed, validated and set again with the YUV 4:2:0 preference when that retry is valid, decided as hardware 4:2:0, and has the same timing; the head is then set with `yuv420Mode` hardware. Modes RGB already accepts are untouched. Idea and first implementation by backdash756 (pull request 459, limited to one rig's handles); this one is general.
 
+## GSP-RM boot retry on non-Ada cards
+
+`620-vtd-gsp-panic-guard.patch` covers a panic seen on a GA104 card when macOS VT-d/AppleVTD was enabled. GSP-RM boot failed, the retry path multiplied the WPR end margin by the attempt count, and the resulting WPR geometry needed about 552MB while the card pre-scrubs only 256MB. `kgspPrepareScrubberImageIfNeeded_TU102` then entered the Ada-only scrubber allocator, whose `__ksec2GetBinArchiveSecurescrubUcode__` HAL is deliberately NULL on every non-Ada chip; the unchecked call jumped to address zero.
+
+The first hunk is the fix: on a chip without `bScrubberUcodeSupported`, a geometry that does not fit the pre-scrubbed region now returns `NV_ERR_INSUFFICIENT_RESOURCES` with both sizes in the log, before the allocator and before another boot attempt. The second hunk NULL-checks the same HAL in `kgspAllocateScrubberUcodeImage_IMPL` for any future caller. The third hunk keeps the firmware-heap clamp from wrapping when the retry margin asks for more than the pre-scrubbed region: the clamp is set to zero instead of a huge value. Together they refuse the impossible layout rather than booting GSP-RM over unscrubbed memory.
+
 Applying the chain: every patch here applies with `--fuzz=0` to a pristine open-gpu-kernel-modules 620.70.06, in file-name order
 (`610-` and `615-` patches keep their names). `610-display-completion.patch` was rewritten for 620 (its flip-pending function is
 inserted before `FramebufferConsoleDisabled`, and the function table entry was added; the 620 header already declares

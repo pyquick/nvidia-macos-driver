@@ -346,6 +346,7 @@ static BOOL nvmtl_m4_range(MTL4BufferRange r, id<MTLBuffer> *buf, NSUInteger *of
     return nvmtl_m4_resolve(r.bufferAddress, buf, off) != 0;
 }
 
+API_AVAILABLE(macos(26.0))
 static MTLAccelerationStructureGeometryDescriptor *nvmtl_m4_geometry(MTL4AccelerationStructureGeometryDescriptor *g)
 {
     id<MTLBuffer> b = nil; NSUInteger o = 0;
@@ -686,6 +687,7 @@ static id nvmtl_m4_feedback_target(MTL4CommitOptions *o)
     return iv ? object_getIvar(o, iv) : nil;
 }
 
+API_AVAILABLE(macos(26.0))
 static void nvmtl_m4_run_feedback(id target, id<MTL4CommitFeedback> fb)
 {
     if (!target) return;

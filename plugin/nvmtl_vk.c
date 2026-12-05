@@ -183,8 +183,8 @@ static long nvmtl_gpu_wait_budget_ms(void)
     cached = (me && strcmp(me, "WindowServer") == 0) ? 5000 : 60000;
     return cached;
 }
-static size_t g_alloc_bytes;
-static uint64_t g_buf_made, g_buf_gone, g_img_made, g_img_gone;
+static _Atomic size_t g_alloc_bytes;
+static _Atomic uint64_t g_buf_made, g_buf_gone, g_img_made, g_img_gone;
 static uint64_t g_pool_blocks, g_pool_live, g_pool_bytes;
 static uint64_t g_img_align, g_sys_align;
 void (*nvmtl_purge_report_hook)(const char *why);
@@ -308,7 +308,9 @@ void nvmtl_heaps_dump(FILE *f, void (*emit)(void *, const char *));   /* NVMTLOb
 // submit that was in flight when the app freed it. vkDestroyBuffer releases the address at once, and NVK does not
 // wait for the GPU, so a per-frame buffer freed while a submit still stored through it was a page-table fault
 // attributed to whatever ran next. Same shape as the image grace and the page lifetime. NVMTL_BUFFER_GRACE=0 turns it off.
-typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; } nvmtl_bgrace;
+typedef struct nvmtl_bgrace { nvk_buffer b; nvmtl_pl_node life; int park; } nvmtl_bgrace;
+/* park: the buffer was handed to the park, not destroyed - retire it (park it) once the submits in flight at its death
+   complete. Parking it at once reused the very GPU address a frame still in flight was reading. */
 static nvmtl_pl_state g_bg; static pthread_mutex_t g_bg_lock = PTHREAD_MUTEX_INITIALIZER;
 static int nvmtl_buffer_grace_on(void)
 {
@@ -324,6 +326,8 @@ static void nvmtl_vw_tic_note(const void *view);   /* the view's descriptor indi
 static void nvmtl_tabshadow_tick(void);              /* the GPU-side shadow of NVK's image table, every few submits and at every table growth */
 static void nvmtl_vw_note_died(const void *view);
 static void nvmtl_buffer_grace_reap(void);
+static void nvmtl_imported_reap_poke(void);
+static void nvmtl_vk_buffer_retire_body(nvk_buffer *b);
 static void nvmtl_fx_note_buffer_gone(nvk_buffer *b, uint32_t where);
 static __thread const char *t_fx_dying;   // the label the next image death on this thread is recorded under
 void nvmtl_vk_image_dying_label(const char *label) { t_fx_dying = label; }
@@ -375,6 +379,17 @@ static uint64_t nvmtl_grace_seq_locked(void)
 {
     const uint64_t pending = g_cmd_begun > g_cmd_submitted + g_cmd_abandoned ? g_cmd_begun - g_cmd_submitted - g_cmd_abandoned : 0;
     return g_cmd_submitted + pending;
+}
+uint64_t nvmtl_vk_park_death_seq(void)
+{
+    pthread_mutex_lock(&g_grace_lock);
+    const uint64_t seq = nvmtl_grace_seq_locked();
+    pthread_mutex_unlock(&g_grace_lock);
+    return seq;
+}
+int nvmtl_vk_park_ready(uint64_t seq)
+{
+    return seq <= __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE);
 }
 static void nvmtl_vk_texel_view_destroy_now(void *alias, void *view);
 static void nvmtl_image_grace_reap(void)
@@ -1737,7 +1752,7 @@ static int  private_pool_on(void);
 static int  private_pool_buffer_create(size_t size, nvk_buffer *out);
 static int  image_pool_bind(nvk_image *out);
 static void image_pool_release(nvk_image *out);
-#define NVMTL_BUFPARK_N     32
+#define NVMTL_BUFPARK_N     256
 #define NVMTL_BUFPARK_BYTES (1024ull << 20)
 #define NVMTL_BUFPARK_MAX1  (512ull << 20)
 #define NVMTL_BUFPARK_AGE_NS (5000000000ull)   /* parked memory (system RAM is wired) is let go after 5 s unused */
@@ -2131,6 +2146,21 @@ int nvmtl_vk_format_is_storage(uint32_t vkfmt)
     VkFormatProperties fpz; memset(&fpz, 0, sizeof fpz); fp(g_pdev, (VkFormat)vkfmt, &fpz);
     return (fpz.optimalTilingFeatures & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT) != 0;
 }
+// Can the mip chain (vkCmdBlitImage with VK_FILTER_LINEAR, halving each level) carry this format? A format without
+// linear filtering would make a 2:1 downsample pick one texel (aliasing) instead of averaging, which is worse than
+// the unwritten levels it replaces. The chain only runs on optimal-tiled images (a buffer alias is one level), so
+// optimal tiling is the feature set to ask about.
+int nvmtl_vk_format_supports_blit(uint32_t vkfmt)
+{
+    static void (*fp)(VkPhysicalDevice, VkFormat, VkFormatProperties *); static int tried;
+    if (nvmtl_vk_init()) return 0;
+    if (!tried) { tried = 1; fp = (void (*)(VkPhysicalDevice, VkFormat, VkFormatProperties *))pvkGetInstanceProcAddr(g_inst, "vkGetPhysicalDeviceFormatProperties");
+                  if (!fp) nvlog("vk: vkGetPhysicalDeviceFormatProperties is missing — the mip chain cannot be checked"); }
+    if (!fp) return 0;
+    VkFormatProperties fpz; memset(&fpz, 0, sizeof fpz); fp(g_pdev, (VkFormat)vkfmt, &fpz);
+    const VkFormatFeatureFlags need = VK_FORMAT_FEATURE_BLIT_SRC_BIT | VK_FORMAT_FEATURE_BLIT_DST_BIT | VK_FORMAT_FEATURE_SAMPLED_IMAGE_FILTER_LINEAR_BIT;
+    return (fpz.optimalTilingFeatures & need) == need;
+}
 static int nvmtl_vk_cube_compat(uint32_t mtl_type, uint32_t w, uint32_t h, uint32_t layers)
 { return mtl_type == 3 && w == h && w <= 0x8000 && layers >= 6; }
 static uint32_t nvmtl_vk_srgb_pair(uint32_t f)
@@ -2279,7 +2309,7 @@ static int nvmtl_vk_view_guard(const nvk_image *img, uint32_t vkfmt, int a8, VkI
     uint32_t bw = 1, bh = 1, bb = 0;
     if (img->bw > 1 && !nvmtl_vk_format_block(vkfmt, &bw, &bh, &bb) && levelCount != 1) {
         nvlog("%s: uncompressed view of a block-compressed image over %u levels refused (NVK allows 1)", who, levelCount); return -1; }
-    if (!(img->usage & VK_IMAGE_USAGE_STORAGE_BIT) || (!a8 && nvmtl_vk_format_is_storage(vkfmt))) return 0;
+    if (!(img->usage & VK_IMAGE_USAGE_STORAGE_BIT) || nvmtl_vk_format_is_storage(vkfmt)) return 0;
     *uci = (VkImageViewUsageCreateInfo){ VK_STRUCTURE_TYPE_IMAGE_VIEW_USAGE_CREATE_INFO, NULL,
                                          (VkImageUsageFlags)((img->usage & ~(uint32_t)VK_IMAGE_USAGE_STORAGE_BIT)
                                              | ((img->usage & VK_IMAGE_USAGE_COLOR_ATTACHMENT_BIT) && nvmtl_fbfetch_on() ? VK_IMAGE_USAGE_INPUT_ATTACHMENT_BIT : 0)) };
@@ -2785,7 +2815,10 @@ static int nvmtl_vk_image_create_typed_lifetime_body(uint32_t w, uint32_t h, uin
     if (!mips) mips = 1;
     VkFormat fmt = (VkFormat)vkfmt;
     const int wantStorage = storage;
-    storage = storage && !a8 && nvmtl_vk_format_is_storage(vkfmt);
+    // An A8Unorm texture is an R8 image whose view carries Metal's alpha in the red lane. R8 is a storage format,
+    // so a fragment/kernel `access::write` can land here instead of going to the dummy (usage Unknown surfaces
+    // were the only place that mattered before, where nothing tried). The view keeps its a8 swizzle.
+    storage = storage && nvmtl_vk_format_is_storage(vkfmt);
     memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = mips; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4;
     out->storage = storage ? 1 : 0; out->mtl_type = mtl_type; out->layers = layers;
     { uint32_t bb = 0; if (nvmtl_vk_format_block(vkfmt, &out->bw, &out->bh, &bb)) { out->bpp = bb; out->storage = 0; storage = 0; } }
@@ -5384,8 +5417,18 @@ int nvmtl_vk_pipeline_create_vin(const void *vs, size_t vn, const void *fs, size
                                  const nvk_vertex_input *vin, nvk_pipeline *out)
 { return nvmtl_vk_pipeline_create_vin_ms(vs, vn, fs, fn, vkfmt, depthfmt, blend, vin, 1, out); }
 #define NVMTL_TESS_NVB 8
-#define NVMTL_TESS_PC_BYTES 96
-_Static_assert(NVMTL_SAMPLE_POSITION_OFFSET >= NVMTL_TESS_PC_BYTES, "fragment and TESC push ranges must not overlap");
+// 0..96 are the TESC's pointers/strides/control points, 96..100 the draw's patchStart. The fragment stage's
+// sample positions live at 96 too; Vulkan only forbids two ranges that name the SAME stage, so the two stages may
+// share those bytes (Metal's push constants are per-stage in the first place).
+#define NVMTL_TESS_PC_BYTES 104
+// NVMTL_TESS_PC=1 restores the old pipeline patchControlPoints 1 (and the matching draw scaling) for an A/B.
+// Unset, a patch carries the pipeline's real control point count.
+static int nvmtl_tess_pc_one(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_TESS_PC"); on = e && !strcmp(e, "1"); }
+    return on;
+}
 
 typedef struct { uint32_t *w; size_t n, cap; int bad; } nvtsb;
 static void nvt_put(nvtsb *b, uint32_t v) {
@@ -5662,17 +5705,24 @@ static uint32_t *nvmtl_tess_make_tcs(const nvt_tese *t, const nvk_tess_desc *td,
       c.glsl = nvt_id(&c); const uint32_t pre[1] = { c.glsl }; nvt_str(&c.caps, 11, pre, 1, "GLSL.std.450", none, 0); }
     NVT(&c.caps, 14, 5348, 1);
     uint32_t arr8 = nvt_id(&c); NVT(&c.glob, 28, arr8, U64, nvt_ku(&c, NVMTL_TESS_NVB)); NVT(&c.deco, 71, arr8, 6, 8);
-    uint32_t pcs = nvt_id(&c); NVT(&c.glob, 30, pcs, U64, U64, U64, U, F, arr8);
+    uint32_t pcs = nvt_id(&c); NVT(&c.glob, 30, pcs, U64, U64, U64, U, F, arr8, U);
     NVT(&c.deco, 71, pcs, 2);
-    { const uint32_t offs[6] = { 0, 8, 16, 24, 28, 32 }; for (uint32_t m = 0; m < 6; m++) NVT(&c.deco, 72, pcs, m, 35, offs[m]); }
+    { const uint32_t offs[7] = { 0, 8, 16, 24, 28, 32, 96 }; for (uint32_t m = 0; m < 7; m++) NVT(&c.deco, 72, pcs, m, 35, offs[m]); }
     uint32_t pc = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 9, pcs), pc, 9);
-    uint32_t inids_t = nvt_id(&c); NVT(&c.glob, 28, inids_t, c.t_vec[NVT_U][2], nvt_ku(&c, 32));
-    uint32_t inids = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 1, inids_t), inids, 1); NVT(&c.deco, 71, inids, 30, 0);
+    // The patch index comes from VertexIndex / control points per patch, and the instance from InstanceIndex.
+    // They used to be fetched as an input array at Location 0, but a tessellation pipeline never builds vertex
+    // input state (control points are pulled through push constants), so that read always returned zero: every
+    // patch then used patch 0's factors and patch id, and a surface whose per-patch data lives in buffers
+    // evaluated one patch over and over. VertexIndex is firstVertex + control point index, so dividing by the
+    // patch size gives the patch's index in the draw including its patchStart.
+    uint32_t vidv = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 1, I), vidv, 1); NVT(&c.deco, 71, vidv, 11, 42);
+    uint32_t iidv = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 1, I), iidv, 1); NVT(&c.deco, 71, iidv, 11, 43);
+    uint32_t primv = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 1, I), primv, 1); NVT(&c.deco, 71, primv, 11, 7);
     uint32_t invid = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 1, I), invid, 1); NVT(&c.deco, 71, invid, 11, 8);
     uint32_t f4 = nvt_id(&c); NVT(&c.glob, 28, f4, F, nvt_ku(&c, 4)); uint32_t f2 = nvt_id(&c); NVT(&c.glob, 28, f2, F, nvt_ku(&c, 2));
     uint32_t outer = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 3, f4), outer, 3); NVT(&c.deco, 71, outer, 11, 11); NVT(&c.deco, 71, outer, 15);
     uint32_t inner = nvt_id(&c); NVT(&c.glob, 59, nvt_ptr(&c, 3, f2), inner, 3); NVT(&c.deco, 71, inner, 11, 12); NVT(&c.deco, 71, inner, 15);
-    uint32_t iface[48]; uint32_t nif = 0; iface[nif++] = inids; iface[nif++] = invid; iface[nif++] = outer; iface[nif++] = inner;
+    uint32_t iface[48]; uint32_t nif = 0; iface[nif++] = vidv; iface[nif++] = iidv; iface[nif++] = primv; iface[nif++] = invid; iface[nif++] = outer; iface[nif++] = inner;
     uint32_t outv[40], pidout = 0;
     for (int i = 0; i < npl; i++) {
         const nvt_in *e = pl[i].in; uint32_t ty = c.t_vec[e->kind][e->comps];
@@ -5692,8 +5742,22 @@ static uint32_t *nvmtl_tess_make_tcs(const nvt_tese *t, const nvk_tess_desc *td,
     #define NVT_PC(ptrty, ty, ...) ({ uint32_t p_ = nvt_id(&c), v_ = nvt_id(&c); NVT(&c.fn, 65, ptrty, p_, pc, __VA_ARGS__); NVT(&c.fn, 61, ty, v_, p_); v_; })
     uint32_t fac = NVT_PC(pu64, U64, nvt_ku(&c, 0)), cpx = NVT_PC(pu64, U64, nvt_ku(&c, 1)), pix = NVT_PC(pu64, U64, nvt_ku(&c, 2));
     uint32_t istr = NVT_PC(pu32, U, nvt_ku(&c, 3)), scl = NVT_PC(pf32, F, nvt_ku(&c, 4));
-    uint32_t ids = ({ uint32_t p_ = nvt_id(&c), v_ = nvt_id(&c); NVT(&c.fn, 65, nvt_ptr(&c, 1, c.t_vec[NVT_U][2]), p_, inids, nvt_ku(&c, 0)); NVT(&c.fn, 61, c.t_vec[NVT_U][2], v_, p_); v_; });
-    uint32_t pos = nvt_ex(&c, U, ids, 0), iid = nvt_ex(&c, U, ids, 1);
+    uint32_t iid = ({ uint32_t v_ = nvt_id(&c); NVT(&c.fn, 61, I, v_, iidv); nvt_op1(&c, 124, U, v_); });
+    // The absolute patch index: PrimitiveId (the patch's index within this draw) plus the draw's patchStart,
+    // pushed by nvmtl_vk_cmd_draw_patches. NVMTL_TESS_PATCHID=vertex keeps the VertexIndex-derived form for an
+    // A/B (on this NVK VertexIndex in a TCS does not carry the control point index the way it must).
+    uint32_t start = NVT_PC(pu32, U, nvt_ku(&c, 6));
+    static int want_prim = -1;
+    if (want_prim < 0) { const char *e = getenv("NVMTL_TESS_PATCHID"); want_prim = !(e && !strcmp(e, "vertex")); }
+    uint32_t pos;
+    if (want_prim) {
+        uint32_t v_ = nvt_id(&c); NVT(&c.fn, 61, I, v_, primv);
+        pos = nvt_op2(&c, 128, U, nvt_op1(&c, 124, U, v_), start);   // IAdd: patchStart + PrimitiveId
+    } else {
+        uint32_t vi = ({ uint32_t v_ = nvt_id(&c); NVT(&c.fn, 61, I, v_, vidv); nvt_op1(&c, 124, U, v_); });
+        // VertexIndex is firstVertex + control point index; firstVertex is patchStart * patch size.
+        pos = (td->n > 1 && !nvmtl_tess_pc_one()) ? nvt_op2(&c, 134, U, vi, nvt_ku(&c, td->n)) : vi;
+    }
     uint32_t inv = ({ uint32_t v_ = nvt_id(&c); NVT(&c.fn, 61, I, v_, invid); nvt_op1(&c, 124, U, v_); });
     uint32_t z64 = nvt_k64(&c, 0);
     uint32_t pid = nvt_load_if(&c, nvt_op2(&c, 171, c.t_bool, pix, z64),
@@ -5876,6 +5940,18 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
         uint32_t *tc = nvmtl_tess_make_tcs(&t0, td, vin, pidloc, out->tess_vb, &nvb, &tcn, why2, sizeof why2);
         uint32_t *gv = tc ? nvmtl_tess_make_vs(&gvn) : NULL;
         if (!tc || !gv) { nvlog("tess pipeline REFUSED: %s", tc ? "out of memory building the tessellation vertex stage" : why2); free(te); free(tc); return -1; }
+        {   // NVMTL_TESS_DUMP=<dir>: write the synthesized modules for offline disassembly (diagnostic).
+            const char *dd = getenv("NVMTL_TESS_DUMP");
+            if (dd && *dd) {
+                static _Atomic unsigned seq;
+                const unsigned k = atomic_fetch_add(&seq, 1);
+                char path[512];
+                snprintf(path, sizeof path, "%s/nvmtl-tess-%d-tese-%u.spv", dd, (int)getpid(), k);
+                FILE *df = fopen(path, "wb"); if (df) { fwrite(te, 4, ten, df); fclose(df); }
+                snprintf(path, sizeof path, "%s/nvmtl-tess-%d-tesc-%u.spv", dd, (int)getpid(), k);
+                df = fopen(path, "wb"); if (df) { fwrite(tc, 4, tcn, df); fclose(df); }
+            }
+        }
         vdata = [NSData dataWithBytesNoCopy:te length:ten * 4 freeWhenDone:YES];
         ttcd = [NSData dataWithBytesNoCopy:tc length:tcn * 4 freeWhenDone:YES];
         tvsd = [NSData dataWithBytesNoCopy:gv length:gvn * 4 freeWhenDone:YES];
@@ -5979,7 +6055,11 @@ static int nvmtl_vk_pipeline_create_impl_lifetime_body(const void *vs, size_t vn
     VkPipelineVertexInputStateCreateInfo vi = { VK_STRUCTURE_TYPE_PIPELINE_VERTEX_INPUT_STATE_CREATE_INFO, ndiv ? &vdi : NULL, 0, nvib, vib, nvia, via };
     VkPipelineInputAssemblyStateCreateInfo ia = { VK_STRUCTURE_TYPE_PIPELINE_INPUT_ASSEMBLY_STATE_CREATE_INFO, NULL, 0,
         td ? VK_PRIMITIVE_TOPOLOGY_PATCH_LIST : VK_PRIMITIVE_TOPOLOGY_TRIANGLE_LIST, VK_FALSE };
-    VkPipelineTessellationStateCreateInfo tss = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0, 1 };
+    // The control points per patch default to the pipeline's tessellation descriptor (the TESE's InputVertices).
+    // This was hardcoded to 1. NVMTL_TESS_PC=1 restores that for an A/B; the draw's vertex count is scaled the
+    // same way (nvmtl_vk_cmd_draw_patches / nvmtl_tess_pc_one).
+    VkPipelineTessellationStateCreateInfo tss = { VK_STRUCTURE_TYPE_PIPELINE_TESSELLATION_STATE_CREATE_INFO, NULL, 0,
+        (td && !nvmtl_tess_pc_one()) ? td->n : 1u };
     VkPipelineViewportStateCreateInfo vps = { VK_STRUCTURE_TYPE_PIPELINE_VIEWPORT_STATE_CREATE_INFO, NULL, 0, 1, NULL, 1, NULL };
     // At most 25 states with stencil, depth bounds, dynamic vertex stride, line width, sample locations and dynamic-state3.
     VkDynamicState dyn[26] = { VK_DYNAMIC_STATE_VIEWPORT, VK_DYNAMIC_STATE_SCISSOR, VK_DYNAMIC_STATE_CULL_MODE,
@@ -8579,6 +8659,7 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     // Every submit up to this one has completed (one in-order queue): dead images whose last possible reader was
     // among them can go now (NVMTL_IMAGE_GRACE).
     if (c->fx_seq) { pthread_mutex_lock(&g_grace_lock); if (c->fx_seq > g_cmd_finished_seq) __atomic_store_n(&g_cmd_finished_seq, c->fx_seq, __ATOMIC_RELEASE); pthread_mutex_unlock(&g_grace_lock);
+                     nvmtl_imported_reap_poke();
                      nvmtl_image_grace_reap(); nvmtl_page_cool_reap(); nvmtl_buffer_grace_reap(); nvmtl_slot_drop_reap();
                      nvmtl_tabshadow_tick(); }
     if (c->wseq && c->wseq != NVMTL_WSEQ_BLIND) {
@@ -8644,6 +8725,142 @@ int nvmtl_vk_submit_finish(nvmtl_inflight *f)
     return 0;
 }
 
+// Imported host-pointer async reaper: Apple's OpenCL-on-Metal bridge wraps page-aligned host pointers via
+// newBufferWithBytesNoCopy: (VK_EXT_external_memory_host) and drops them in bursts when command buffers finish.
+// Running nvRmApiFree synchronously on nvmtl_pump_queue serialized 8.4 s of ioctl stalls across Geekbench OpenCL.
+// Eligible ONLY once buffer-grace proves every in-flight submit has completed, ONLY for imported buffers
+// (mem->base.map == NULL in NVK, so dev->mappings is untouched), and NEVER when _hostDealloc is set (sync_free).
+#define NVMTL_IREAP_CAP       64u
+#define NVMTL_IREAP_MAX_BYTES (512ull << 20)
+#define NVMTL_IREAP_LARGE_MIN (16ull << 20)
+typedef struct { void *buf, *mem; size_t alloc; } nvmtl_ireap_item;
+static pthread_mutex_t g_ireap_lock = PTHREAD_MUTEX_INITIALIZER;
+static pthread_cond_t  g_ireap_cv   = PTHREAD_COND_INITIALIZER;
+static nvmtl_ireap_item g_ireap_q[NVMTL_IREAP_CAP];
+static unsigned g_ireap_head, g_ireap_n;
+static uint64_t g_ireap_bytes;
+static int g_ireap_scheduled, g_ireap_busy, g_ireap_exiting;
+static dispatch_queue_t g_ireap_dq;
+static dispatch_once_t g_ireap_once;
+static _Atomic uint64_t g_ireap_queued, g_ireap_freed, g_ireap_sync_fallback;
+static int nvmtl_imported_reap_on(size_t alloc)
+{
+    static int on = -1;
+    if (on < 0) {
+        const char *e = getenv("NVMTL_SYNC_IMPORT_FREE");
+        // Background unpinning sharply regressed Video Filter on the RTX 5090.
+        on = e && !strcmp(e, "0") ? 1 : e && !strcmp(e, "large") ? 2 : 0;
+        nvlog("vk: imported host-pointer async reaper %s (NVMTL_SYNC_IMPORT_FREE=%s)",
+              on == 1 ? "ON (all eligible imports)" : on == 2 ? "ON (imports of 16 MiB or more)" : "OFF",
+              e ? e : "unset");
+    }
+    return on == 1 || (on == 2 && alloc >= NVMTL_IREAP_LARGE_MIN);
+}
+static void nvmtl_imported_reap_poke(void)
+{
+    if (atomic_load_explicit(&g_ireap_queued, memory_order_relaxed) ==
+        atomic_load_explicit(&g_ireap_freed, memory_order_relaxed))
+        return;
+    pthread_mutex_lock(&g_ireap_lock);
+    pthread_cond_broadcast(&g_ireap_cv);
+    pthread_mutex_unlock(&g_ireap_lock);
+}
+static void nvmtl_imported_reap_worker(void *ctx)
+{
+    (void)ctx;
+    size_t prev_alloc = 0;
+    for (;;) {
+        pthread_mutex_lock(&g_ireap_lock);
+        if (prev_alloc) { g_ireap_bytes -= prev_alloc; prev_alloc = 0; g_ireap_busy = 0; pthread_cond_broadcast(&g_ireap_cv); }
+        if (!g_ireap_n || g_ireap_exiting) { g_ireap_scheduled = 0; pthread_cond_broadcast(&g_ireap_cv); pthread_mutex_unlock(&g_ireap_lock); return; }
+        nvmtl_ireap_item it = g_ireap_q[g_ireap_head];
+        g_ireap_head = (g_ireap_head + 1u) % NVMTL_IREAP_CAP;
+        g_ireap_n--;
+        g_ireap_busy = 1;
+        const int congested = g_ireap_exiting || g_ireap_n >= NVMTL_IREAP_CAP / 2u;
+        pthread_mutex_unlock(&g_ireap_lock);
+        prev_alloc = it.alloc;
+        if (atomic_load(&g_state) == 1) {
+            pvkDestroyBuffer(g_dev, (VkBuffer)it.buf, NULL);
+            if (!congested && atomic_load(&g_cmd_submitted) > __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE)) {
+                pthread_mutex_lock(&g_ireap_lock);
+                if (!g_ireap_exiting && g_ireap_n < NVMTL_IREAP_CAP / 2u &&
+                    atomic_load(&g_cmd_submitted) > __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE)) {
+                    struct timespec ts = { 0, 2000000L };
+                    pthread_cond_timedwait_relative_np(&g_ireap_cv, &g_ireap_lock, &ts);
+                }
+                pthread_mutex_unlock(&g_ireap_lock);
+            }
+            pvkFreeMemory(g_dev, (VkDeviceMemory)it.mem, NULL);
+        }
+        g_alloc_bytes -= it.alloc;
+        const uint64_t k = atomic_fetch_add(&g_ireap_freed, 1) + 1;
+        if (!(k & (k - 1)) && k >= 64)
+            nvlog("vk: imported reaper: %llu freed off-pump (%llu sync fallbacks)",
+                  (unsigned long long)k, (unsigned long long)atomic_load(&g_ireap_sync_fallback));
+    }
+}
+static void nvmtl_imported_reap_atexit(void)
+{
+    pthread_mutex_lock(&g_ireap_lock);
+    g_ireap_exiting = 1;
+    pthread_cond_broadcast(&g_ireap_cv);
+    while (g_ireap_n) {
+        nvmtl_ireap_item it = g_ireap_q[g_ireap_head];
+        g_ireap_head = (g_ireap_head + 1u) % NVMTL_IREAP_CAP;
+        g_ireap_n--;
+        pthread_mutex_unlock(&g_ireap_lock);
+        if (atomic_load(&g_state) == 1) {
+            pvkDestroyBuffer(g_dev, (VkBuffer)it.buf, NULL);
+            pvkFreeMemory(g_dev, (VkDeviceMemory)it.mem, NULL);
+        }
+        g_alloc_bytes -= it.alloc;
+        atomic_fetch_add(&g_ireap_freed, 1);
+        pthread_mutex_lock(&g_ireap_lock);
+        g_ireap_bytes -= it.alloc;
+    }
+    for (int tries = 0; g_ireap_busy && tries < 40; tries++) {
+        struct timespec ts = { 0, 50000000L };
+        pthread_cond_timedwait_relative_np(&g_ireap_cv, &g_ireap_lock, &ts);
+    }
+    pthread_mutex_unlock(&g_ireap_lock);
+}
+static void nvmtl_imported_reap_init(void *ctx)
+{
+    (void)ctx;
+    dispatch_queue_attr_t a = dispatch_queue_attr_make_with_qos_class(DISPATCH_QUEUE_SERIAL, QOS_CLASS_USER_INITIATED, 0);
+    g_ireap_dq = dispatch_queue_create("com.nullmoth.nvmtl.imported_reap", a);
+    if (g_ireap_dq) atexit(nvmtl_imported_reap_atexit);
+}
+static int nvmtl_imported_reap_enqueue(const nvk_buffer *b)
+{
+    if (!b || !b->imported || !b->map || !b->alloc || b->pool || b->placed || b->bind_lost || b->bar1 || b->sync_free || !b->buf || !b->mem)
+        return 0;
+    if (!nvmtl_buffer_grace_on() || !nvmtl_imported_reap_on(b->alloc)) return 0;
+    dispatch_once_f(&g_ireap_once, NULL, nvmtl_imported_reap_init);
+    if (!g_ireap_dq) return 0;
+    int start = 0;
+    pthread_mutex_lock(&g_ireap_lock);
+    if (g_ireap_exiting) {
+        pthread_mutex_unlock(&g_ireap_lock);
+        return 0;
+    }
+    if (g_ireap_n >= NVMTL_IREAP_CAP || g_ireap_bytes + b->alloc > NVMTL_IREAP_MAX_BYTES) {
+        pthread_mutex_unlock(&g_ireap_lock);
+        atomic_fetch_add(&g_ireap_sync_fallback, 1);
+        return 0;
+    }
+    const unsigned idx = (g_ireap_head + g_ireap_n) % NVMTL_IREAP_CAP;
+    g_ireap_q[idx] = (nvmtl_ireap_item){ b->buf, b->mem, b->alloc };
+    g_ireap_n++;
+    g_ireap_bytes += b->alloc;
+    if (!g_ireap_scheduled) { g_ireap_scheduled = 1; start = 1; }
+    pthread_mutex_unlock(&g_ireap_lock);
+    atomic_fetch_add(&g_ireap_queued, 1);
+    if (start) dispatch_async_f(g_ireap_dq, NULL, nvmtl_imported_reap_worker);
+    return 1;
+}
+
 static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b);
 static __thread int t_grace_reaping;   /* set while the grace reap destroys: the death was recorded at the app's free */
 void nvmtl_vk_buffer_destroy(nvk_buffer *b)
@@ -8674,7 +8891,8 @@ static void nvmtl_buffer_grace_reap(void)
     nvmtl_pl_node *due; unsigned n;
     pthread_mutex_lock(&g_bg_lock); n = nvmtl_pl_reap(&g_bg, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), &due); pthread_mutex_unlock(&g_bg_lock);
     t_grace_reaping = 1;
-    while (due) { nvmtl_pl_node *e = due; due = e->cool; nvmtl_bgrace *g = (nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life)); nvmtl_vk_buffer_destroy_body(&g->b); free(g); }
+    while (due) { nvmtl_pl_node *e = due; due = e->cool; nvmtl_bgrace *g = (nvmtl_bgrace *)((char *)e - offsetof(nvmtl_bgrace, life));
+                  if (g->park) nvmtl_vk_buffer_retire_body(&g->b); else nvmtl_vk_buffer_destroy_body(&g->b); free(g); }
     t_grace_reaping = 0;
     if (n && (g_bg.reaped & 0xFFF) < n) nvlog("vk: buffer grace: %llu freed buffers destroyed after their submits completed so far, %llu held now",
                                             (unsigned long long)g_bg.reaped, (unsigned long long)g_bg.ncool);
@@ -8688,6 +8906,10 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
     g_buf_gone++;
     if (!t_grace_reaping) nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
     nvmtl_live_remove(b);
+    if (nvmtl_imported_reap_enqueue(b)) {
+        memset(b, 0, sizeof *b);
+        return;
+    }
     pvkDestroyBuffer(g_dev, (VkBuffer)b->buf, NULL);
     if (b->pool) pool_buffer_release(b);
     if (!b->placed && !b->imported && b->mem && b->map && pvkUnmapMemory) { pvkUnmapMemory(g_dev, (VkDeviceMemory)b->mem); b->map = NULL; }
@@ -8707,11 +8929,16 @@ static void nvmtl_vk_buffer_destroy_body(nvk_buffer *b)
     memset(b, 0, sizeof *b);
 }
 
-void nvmtl_vk_buffer_retire(nvk_buffer *b)
+static int nvmtl_buffer_park_eligible(const nvk_buffer *b)
+{
+    return bpark_on() && b && b->buf && !b->pool && !b->placed && !b->imported && !b->bind_lost && !b->moff
+        && b->mem && b->alloc && b->alloc <= NVMTL_BUFPARK_MAX1;
+}
+// The park itself. The wrap below only reaches it once every submit that could still read the buffer has completed.
+static void nvmtl_vk_buffer_retire_body(nvk_buffer *b)
 {
     if (g_state != 1 || !b || !b->buf) return;
-    if (!bpark_on() || b->pool || b->placed || b->imported || b->moff || !b->mem || !b->alloc || b->alloc > NVMTL_BUFPARK_MAX1) {
-        nvmtl_vk_buffer_destroy(b); return; }
+    if (!nvmtl_buffer_park_eligible(b)) { nvmtl_vk_buffer_destroy(b); return; }
     const uint64_t t0 = nvmtl_perf_now();
     const size_t n = b->size;
     nvk_buffer ev[NVMTL_BUFPARK_N + 1]; unsigned nev = 0;
@@ -8730,6 +8957,29 @@ void nvmtl_vk_buffer_retire(nvk_buffer *b)
     if (nev) atomic_fetch_add(&g_bpark_evicted, nev);
     atomic_fetch_add(&g_bpark_parked, 1); bpark_census("park");
     nvmtl_perf_note(NVP_BUFDEL, t0, n);
+}
+void nvmtl_vk_buffer_retire(nvk_buffer *b)
+{
+    if (g_state == 1 && b && b->buf && nvmtl_buffer_grace_on() && nvmtl_buffer_park_eligible(b)) {
+        // The park hands the VkBuffer - and its GPU address - to the next create of this exact size. Doing that at the
+        // app's free reused the address under a submit that was still reading it (a compute shader read the new
+        // owner's bytes, or faulted in a block the park had already returned). Hold it like a destroy until the submits
+        // in flight at its death complete, then park it.
+        nvmtl_bgrace *g = calloc(1, sizeof *g);
+        if (g) {
+            g->park = 1;
+            nvmtl_fx_note_buffer_gone(b, (b->pool ? NVMTL_FX_POOLED : 0) | (b->placed ? NVMTL_FX_PLACED : 0));
+            nvmtl_live_relabel(b, NVMTL_LV_DYING);
+            g->b = *b; memset(b, 0, sizeof *b);
+            nvmtl_pl_stamp(&g->life, g_cmd_submitted);
+            pthread_mutex_lock(&g_bg_lock); nvmtl_pl_made(&g_bg);
+            const int now = nvmtl_pl_release(&g_bg, &g->life, __atomic_load_n(&g_cmd_finished_seq, __ATOMIC_ACQUIRE), 0);
+            pthread_mutex_unlock(&g_bg_lock);
+            if (now) { t_grace_reaping = 1; nvmtl_vk_buffer_retire_body(&g->b); t_grace_reaping = 0; free(g); }
+            return;
+        }
+    }
+    nvmtl_vk_buffer_retire_body(b);
 }
 
 // Serialize operations that record or consume work for one image. This closes the submit-to-token-publication window:
@@ -10058,9 +10308,9 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
 {
     if (c->nobind) return 0;
     if (!p || !p->tess || !fac) return -1;
-    struct { uint64_t fac, cpx, pix; uint32_t istride; float scale; uint64_t vb[NVMTL_TESS_NVB]; } pc;
-    _Static_assert(sizeof pc == NVMTL_TESS_PC_BYTES, "the TESC's push-constant block is 96 bytes, offsets 0/8/16/24/28/32");
-    memset(&pc, 0, sizeof pc); pc.fac = fac; pc.cpx = cpx; pc.pix = pix; pc.istride = istride; pc.scale = scale;
+    struct { uint64_t fac, cpx, pix; uint32_t istride; float scale; uint64_t vb[NVMTL_TESS_NVB]; uint32_t start; } pc;
+    _Static_assert(sizeof pc == NVMTL_TESS_PC_BYTES, "the TESC's push-constant block is 104 bytes, offsets 0/8/16/24/28/32/96");
+    memset(&pc, 0, sizeof pc); pc.fac = fac; pc.cpx = cpx; pc.pix = pix; pc.istride = istride; pc.scale = scale; pc.start = start;
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
     for (uint32_t k = 0; k < p->tess_nvb && k < NVMTL_TESS_NVB; k++) {
         uint32_t i = p->tess_vb[k]; nvmtl_slot *sl = t && i < NVMTL_NVIN ? &t->s[0][i] : NULL;
@@ -10073,8 +10323,14 @@ int nvmtl_vk_cmd_draw_patches(nvk_cmdbuf *c, const nvk_pipeline *p, uint64_t fac
     pvkCmdPushConstants(c->cb, (VkPipelineLayout)p->layout, VK_SHADER_STAGE_TESSELLATION_CONTROL_BIT, 0, sizeof pc, &pc);
     pvkCmdSetPrimitiveTopology(c->cb, VK_PRIMITIVE_TOPOLOGY_PATCH_LIST);
     pvkCmdSetPrimitiveRestartEnable(c->cb, VK_FALSE);
+    // Vulkan's vertexCount is the number of VERTICES: the tessellator groups every patchControlPoints of them into
+    // one patch (Metal's count/start are patches). A tessellation pipeline built before this scaled them carried
+    // patchControlPoints 1, which made the two agree by accident; with the pipeline's real patch size the draw must
+    // enumerate count * n control points from start * n. Indirect patch draws keep Metal's patchCount in their
+    // argument buffer and are left as they were.
+    const uint32_t n = (p->tess_n && !nvmtl_tess_pc_one()) ? p->tess_n : 1u;
     if (ind) pvkCmdDrawIndirect(c->cb, (VkBuffer)ind->buf, indoff, 1, 0);
-    else pvkCmdDraw(c->cb, count, instances ? instances : 1, start, baseInstance);
+    else pvkCmdDraw(c->cb, count * n, instances ? instances : 1, start * n, baseInstance);
     { static int told; if (!told++) nvlog("tess: first patch draw in this process (%s)", ind ? "indirect" : "direct"); }
     return 0;
 }
@@ -11526,7 +11782,7 @@ static int nvmtl_vk_image_create_buffer_alias_lifetime_body(uint32_t w, uint32_t
     VkFormatFeatureFlags lf = fp.linearTilingFeatures;
     if (!(lf & VK_FORMAT_FEATURE_SAMPLED_IMAGE_BIT)) { nvlog("buffer texture: VkFormat %u cannot be sampled LINEAR (features 0x%x)", vkfmt, (unsigned)lf); return -1; }
     int wantS = storage, wantR = render;
-    storage = storage && !a8 && (lf & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
+    storage = storage && (lf & VK_FORMAT_FEATURE_STORAGE_IMAGE_BIT);
     render = render && (lf & VK_FORMAT_FEATURE_COLOR_ATTACHMENT_BIT);
     if (wantS != storage || wantR != render)
         nvlog("buffer texture: VkFormat %u linear features 0x%x drop%s%s", vkfmt, (unsigned)lf, wantS != storage ? " ShaderWrite" : "", wantR != render ? " RenderTarget" : "");
@@ -11888,7 +12144,8 @@ static int nvmtl_vk_image_create_typed_placed_lifetime_body(uint32_t w, uint32_t
     if (!mips) mips = 1;
     VkFormat fmt = (VkFormat)vkfmt;
     const int wantStorage = storage;
-    storage = storage && !a8 && nvmtl_vk_format_is_storage(vkfmt);
+    // A8Unorm is an R8 image with an alpha-in-red view; R8 stores, so let it (see nvmtl_vk_image_create_typed).
+    storage = storage && nvmtl_vk_format_is_storage(vkfmt);
     memset(out, 0, sizeof *out); out->w = w; out->h = h; out->mips = mips; out->fmt = vkfmt; out->bpp = bpp ? bpp : 4;
     out->storage = storage ? 1 : 0; out->mtl_type = mtl_type; out->layers = layers;
     { uint32_t bb = 0; if (nvmtl_vk_format_block(vkfmt, &out->bw, &out->bh, &bb)) { out->bpp = bb; out->storage = 0; storage = 0; } }

@@ -122,10 +122,31 @@ static int nvlog_dropped(const char *fmt, uint64_t *rep) {
     if (n % NVLOG_EVERY == 0) { *rep = n; return 0; }
     return 1;
 }
+// Diagnostic builds: the Memoji picker/editor appexes cannot see a launchd environment variable (so
+// NVMTL_PROCESS_ENV=1 never reaches them) and the sandbox drops their syslog(). They write their driver log
+// into their own container instead, which is the only place their sandbox lets them write.
+static int nvmtl_diag_process(void) {
+    static int on = -1;
+    if (on < 0) {
+        NSString *n = [[NSProcessInfo processInfo] processName];
+        on = n && [n hasPrefix:@"AvatarPicker"] ? 1 : 0;
+    }
+    return on;
+}
 const char *nvmtl_log_path(void) {
 #if NVMTL_RELEASE
     // A release plugin writes no log unless this process opted into its own knobs (NVMTL_PROCESS_ENV=1).
-    if (!nvmtl_process_env_on()) return "/private/tmp/nvmtl-off.log";
+    if (!nvmtl_process_env_on()) {
+        if (!nvmtl_diag_process()) return "/private/tmp/nvmtl-off.log";
+        static char diag[1024]; static int decided;
+        if (!decided) {
+            decided = 1;
+            const char *t = getenv("TMPDIR");
+            snprintf(diag, sizeof diag, "%s/nvmtl-%s.log", (t && *t) ? t : "/private/tmp",
+                     [[[NSProcessInfo processInfo] processName] UTF8String]);
+        }
+        return diag;
+    }
 #endif
     // A diagnostic probe needs its own file even when the system log is writable.
     // Otherwise the per-run fault watcher reads an empty file and misses GPU faults.
@@ -158,7 +179,9 @@ void nvlog_every(const char *fmt, ...) {
 static void nvlog_line(const char *t) {
 #if NVMTL_RELEASE
     if (nvmtl_log_failure(t)) syslog(LOG_ERR, "NullMoth: %s", t);
-    if (!nvmtl_process_env_on()) return;   // the file below is written only for a process that opted in
+    // the file below is written only for a process that opted in, or a diagnostic appex whose sandbox keeps both
+    // the opt-in and syslog() away
+    if (!nvmtl_process_env_on() && !nvmtl_diag_process()) return;
 #else
     syslog(LOG_NOTICE, "NVMTL: %s", t);
 #endif
@@ -1138,6 +1161,24 @@ static int nvmtl_depthfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *aspect)
     default: return -1;
     }
 }
+// Diagnostic capture of an unsupported MTLPixelFormat in a sandboxed app's own temp/cache (unified logging redacts it).
+static void nvmtl_fmt_record(unsigned long f)
+{
+    NSString *line = [NSString stringWithFormat:@"%@ pid %d format %lu\n",
+                      [[NSProcessInfo processInfo] processName], (int)getpid(), f];
+    NSMutableArray<NSString *> *dirs = [NSMutableArray array];
+    const char *t = getenv("TMPDIR"); if (t && *t) [dirs addObject:@(t)];
+    NSString *td = NSTemporaryDirectory(); if (td.length) [dirs addObject:td];
+    NSString *home = NSHomeDirectory();
+    if (home.length) [dirs addObject:[home stringByAppendingPathComponent:@"Library/Caches"]];
+    [dirs addObject:@"/tmp"];
+    NSString *file = [NSString stringWithFormat:@"nvmtl-formats-%d.txt", (int)getpid()];
+    for (NSString *d in dirs) {
+        FILE *fp = fopen([d stringByAppendingPathComponent:file].fileSystemRepresentation, "a");
+        if (!fp) continue;
+        fputs(line.UTF8String, fp); fclose(fp);
+    }
+}
 static int nvmtl_pixfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8)
 {
     *a8 = 0;
@@ -1221,7 +1262,7 @@ static int nvmtl_pixfmt(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8)
     }
     static MTLPixelFormat seen[32]; static int nseen;
     int dup = 0; for (int i = 0; i < nseen; i++) if (seen[i] == f) dup = 1;
-    if (!dup) { if (nseen < 32) seen[nseen++] = f; nvlog("pixel format %lu is NOT carried by this driver yet (compressed / depth-stencil / packed YUV) — nil", (unsigned long)f); }
+    if (!dup) { if (nseen < 32) seen[nseen++] = f; nvmtl_fmt_record((unsigned long)f); nvlog("pixel format %lu is NOT carried by this driver yet (compressed / depth-stencil / packed YUV) — nil", (unsigned long)f); }
     return -1;
 }
 int nvmtl_pixfmt_public(MTLPixelFormat f, uint32_t *vk, uint32_t *bpp, int *a8) { return nvmtl_pixfmt(f, vk, bpp, a8); }
@@ -1438,7 +1479,8 @@ static id<MTLTexture> nvmtl_make_y422_texture(MTLTextureDescriptor *d, NVMTLText
     t->_rbSwap = rbSwap;
     t->_usage = d.usage;
     if (wantStex && !t->_stex) { static unsigned long lost; lost++;
-        if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process)", (unsigned long)d.pixelFormat, lost); }
+        if (!(lost & (lost - 1))) nvlog("newTextureWithDescriptor: pixel format %lu asked for ShaderWrite and NVK cannot make it a storage image — shader writes to it will be LOST (%lu texture(s) so far in this process; %lux%lu mips %lu layers %lu samples %lu usage 0x%lx)", (unsigned long)d.pixelFormat, lost,
+                                        (unsigned long)d.width, (unsigned long)d.height, (unsigned long)d.mipmapLevelCount, (unsigned long)d.arrayLength, (unsigned long)d.sampleCount, (unsigned long)d.usage); }
     nvmtl_texture_desc_swizzle(t, d);
     nvlog("newTextureWithDescriptor: %lux%lu%s -> %p", (unsigned long)d.width, (unsigned long)d.height, t->_stex ? " +storage" : "", (__bridge void *)t); return t; }
 
@@ -1639,6 +1681,16 @@ static int nvmtl_mp_plane_range(uintptr_t base, uintptr_t plane, size_t alloc,
 static int nvmtl_surface_image_create(NVMTLTexture *t, IOSurfaceRef surf, NSUInteger plane, uint32_t w, uint32_t h,
                                       uint32_t vkf, uint32_t bpp, int a8, int stex)
 {
+    // A private image stands for the whole surface, and so does a family-VRAM linear alias: wrappers that read a
+    // surface and wrappers that write it share ONE image (nvmtlNewSurfaceTexture caches it), or what one writes the
+    // other never sees. So the image is made writable whenever the format can be, whatever the first wrapper asked
+    // for. QuartzCore wraps a drawable/surface with usage Unknown, which asks for no ShaderWrite; -usage still
+    // answers ShaderWrite for that wrapper (nvmtl_surface_can_shader_write asks the format, not the image), and the
+    // fragment stage binds the storage view only when _stex is set - so the alias was made non-storage while the
+    // wrapper advertised writes, and every fragment write went to the dummy (Spotlight's icon surfaces stayed
+    // blank). The alias filters this request by the format's LINEAR features and logs a drop, so a format NVK
+    // cannot store linear keeps exactly the old behaviour.
+    if (!stex && nvmtl_vk_format_is_storage(vkf)) stex = 1;
     if (surf && IOSurfaceGetPlaneCount(surf) > 1 && plane < IOSurfaceGetPlaneCount(surf) && nvmtl_vk_surface_share_on() && nvmtl_mp_on()) {
         // Multi-plane surface (fork): plane 0's family VRAM mirrors the whole IOSurface allocation (checked: NV12 1080p /
         // 4K / 720p import with the allocation size), and the kernel pages the whole allocation off. Each plane's image is
@@ -1715,10 +1767,14 @@ static BOOL nvmtl_surface_can_shader_write(NVMTLTexture *texture) {
 // image is already writable whenever its format allows (see nvmtl_surface_image_create), so say so.
 // WindowServer keeps the usage it asked for: it wraps hundreds of surfaces a second, none of them Core Image targets.
 static NSUInteger nvmtl_surface_usage(NSUInteger usage, BOOL fbo, BOOL writable) {
-    // Unknown already permits shader writes, including the storage-twin path.
-    if (usage == MTLTextureUsageUnknown) return usage;
     static int ws = -1;
     if (ws < 0) { const char *me = getprogname(); ws = me && !strcmp(me, "WindowServer"); }
+    // Unknown (0) is QuartzCore's own descriptor for a framebufferOnly=NO drawable, and returning it unchanged made
+    // -usage answer ShaderRead for the one case this function exists for: Core Image refused the drawable and Photo
+    // Booth's preview stayed black. Unknown means "no restriction" inside the driver (an _usage of 0 keeps the
+    // storage-twin path open); what it reports is the surface image's real capability, which is what `writable` says.
+    // A surface the image cannot shader-write keeps Unknown and so keeps answering ShaderRead.
+    if (usage == MTLTextureUsageUnknown && (fbo || ws || !writable)) return usage;
     if (!fbo && !ws) {
         usage |= MTLTextureUsageShaderRead | MTLTextureUsageRenderTarget;
         if (writable) usage |= MTLTextureUsageShaderWrite;

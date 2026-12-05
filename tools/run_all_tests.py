@@ -30,6 +30,7 @@ NEEDS_INPUT = {
     "test_gl_translation.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_resource_phi_fold.py": "needs a built libnvmtl_translate.dylib (build step)",
     "test_patch_chain.sh": "needs a pristine NVIDIA open-gpu-kernel-modules 620.70.06 tree (build_nvrm.sh runs it)",
+    "test_nvencvt_iosurface.py": "needs a built libnvencvt.dylib and a video an NVIDIA card can decode in hardware (build step)",
 }
 BUILD_LINE = re.compile(r"(?:^|[\s*/])(cc|c\+\+|clang|clang\+\+)\s+(.*?)\s+&&\s+\S+")
 TIMEOUT = 600

@@ -32,6 +32,19 @@ enum UvmPmaGpuMemoryType_tag {};
 }
 #undef NVRM
 
+class IOMapper;
+
+// Darwin's nv_dma_device: the per-GPU IOMapper that AppleVTD publishes and the
+// address window RM validates every IOVA against. nv.h only forward-declares
+// the type; Linux uses its own layout, so this one is private to the port.
+struct nv_dma_device {
+    IOMapper    *mapper;          // retained by NVRM; NULL when VT-d/remap is off
+    IOPCIDevice *pci;             // NVRM's provider; not retained
+    NvU64        limit;           // highest IOVA RM may receive
+    NvU32        bits;            // device DMA address width from RM
+    bool         remap_enabled;   // mapper present and not disabled by boot arg
+};
+
 #define NV_XNU_STUB_HIT(name) do { static bool _hit = false; if (!_hit) { _hit = true; kprintf("NVRM-xnu: STUB %s\n", (name)); } } while (0)
 
 struct nv_xnu_pci_slot {
@@ -48,6 +61,7 @@ void  kern_os_free(void *addr);
 // call into RM made for a client waits here while the GPU is in standby. Returns whether the caller was counted.
 int  nv_xnu_pm_enter(void);
 void nv_xnu_pm_exit(int counted);
+void nv_xnu_iommu_report(void);
 }
 struct NvXnuPmUse {
     int counted;

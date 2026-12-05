@@ -25,6 +25,7 @@ extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/IOMapper.h>
 #include <mach/mach_time.h>
 #include <kern/sched_prim.h>
 #include <libkern/OSDebug.h>
@@ -206,6 +207,10 @@ private:
     void notifyFramebuffers(uintptr_t state);
     IOPCIDevice *fPCI = NULL;
     nv_state_t   fNv = {};
+    // AppleVTD publishes one IOMapper per translated device. NVRM owns the
+    // retain; the RM state only sees the non-owning nv_dma_device pointers.
+    nv_dma_device fDmaDev = {};
+    IOMapper     *fMapper = nullptr;
     bool         fPrivateState = false;
     bool         fAdapter = false;
     IOLock      *fUtilizationLock = nullptr;
@@ -722,6 +727,35 @@ bool NVRM::startGPU(IOService *provider)
     if (!super::start(provider)) return false;
     fPCI = OSDynamicCast(IOPCIDevice, provider);
     if (!fPCI) return false;
+    {
+        // With DisableIoMapper=false, IOPCIFamily installs AppleVTD and the GPU
+        // gets an IOMMU parent; copyMapperForDevice returns that mapper. Without
+        // it (DisableIoMapper=true, or no VT-d) the whole backend stays off and
+        // RM keeps using identity physical addresses exactly as before.
+        char noir[8] = {0};
+        const bool disabled = PE_parse_boot_argn("-nvrmnoiommu", noir, sizeof noir);
+        if (fMapper) { fMapper->release(); fMapper = nullptr; }
+        if (!disabled) fMapper = IOMapper::copyMapperForDevice(fPCI);
+        const uint64_t mapperPage = fMapper ? fMapper->getPageSize() : 0;
+        if (fMapper && mapperPage != PAGE_SIZE) {
+            LOG("IOMMU: mapper page size %llu != PAGE_SIZE %llu - remap off (identity DMA)",
+                (unsigned long long)mapperPage, (unsigned long long)PAGE_SIZE);
+            fMapper->release(); fMapper = nullptr;
+        }
+        fDmaDev = {};
+        fDmaDev.pci = fPCI;
+        fDmaDev.mapper = fMapper;
+        fDmaDev.bits = 64;
+        fDmaDev.limit = ~0ULL;
+        fDmaDev.remap_enabled = (fMapper != nullptr);
+        fNv.dma_dev = &fDmaDev;
+        fNv.niso_dma_dev = &fDmaDev;
+        if (fMapper)
+            LOG("IOMMU: AppleVTD mapper present (page %llu) - DMA remap on", (unsigned long long)mapperPage);
+        else
+            LOG("IOMMU: %s - DMA remap off (unchanged)",
+                disabled ? "disabled by -nvrmnoiommu" : "no mapper (VT-d off)");
+    }
     // An unavailable telemetry lock disables this optional interface, not the GPU.
     fUtilizationLock = IOLockAlloc();
     gNVRMTab.add(this, nvrmMultiGpu(), provider->getProperty("nullmoth-auto-primary") == kOSBooleanTrue);
@@ -2147,6 +2181,10 @@ void NVRM::publishBarFacts()
 
 void NVRM::free()
 {
+    nv_xnu_iommu_report();
+    if (fMapper) { fMapper->release(); fMapper = nullptr; }
+    fNv.dma_dev = nullptr;
+    fNv.niso_dma_dev = nullptr;
     if (fUtilizationLock) { IOLockFree(fUtilizationLock); fUtilizationLock = nullptr; }
     super::free();
 }
