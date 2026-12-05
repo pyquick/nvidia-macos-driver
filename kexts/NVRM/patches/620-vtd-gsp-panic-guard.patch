@@ -1,0 +1,81 @@
+diff --git a/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c b/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
+--- a/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
++++ b/src/nvidia/src/kernel/gpu/gsp/arch/turing/kernel_gsp_tu102.c
+@@ -1347,6 +1347,21 @@
+     NV_PRINTF(LEVEL_INFO, "pre-scrubbed memory: 0x%llx bytes, needed: 0x%llx bytes\n",
+               prescrubbedSize, neededSize);
+
++    //
++    // A non-Ada chip has no SEC2 securescrub ucode: the pre-scrubbed region at
++    // the end of FB is the only memory GSP-RM may use. If the WPR geometry grew
++    // past it (for example after a GSP boot retry multiplies the recovery
++    // margin), do not call the Ada-only scrubber allocator; fail the boot with
++    // the sizes on record instead, and leave the NULL HAL alone.
++    //
++    if (!pKernelGsp->bScrubberUcodeSupported && (neededSize > prescrubbedSize))
++    {
++        NV_PRINTF(LEVEL_ERROR,
++                  "pre-scrubbed 0x%llx B cannot hold needed 0x%llx B and this chip has no SEC2 securescrub ucode (bootAttempts %u): refusing GSP boot\n",
++                  prescrubbedSize, neededSize, pKernelGsp->bootAttempts);
++        return NV_ERR_INSUFFICIENT_RESOURCES;
++    }
++
+     // WAR for Bug 5016200 - Always run scrubber from kernel RM for ADA config
+     if ((neededSize > prescrubbedSize) || kgspIsScrubberImageSupported(pGpu, pKernelGsp))
+         NV_CHECK_OK_OR_RETURN(LEVEL_ERROR,
+diff --git a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp_booter.c
+@@ -460,6 +460,18 @@
+
+     NV_ASSERT_OR_RETURN(pKernelSec2 != NULL, NV_ERR_INVALID_STATE);
+     NV_ASSERT_OR_RETURN(ppScrubberUcode != NULL, NV_ERR_INVALID_ARGUMENT);
++
++    //
++    // The generated NVOC HAL is only initialized for Ada; on every other chip
++    // it is deliberately left NULL. Calling the dispatcher would jump through
++    // address zero (the GSP-RM boot retry path has reached this on GA10x), so
++    // report the missing ucode instead.
++    //
++    if (ksec2GetBinArchiveSecurescrubUcode_FNPTR(pKernelSec2) == NULL)
++    {
++        NV_PRINTF(LEVEL_ERROR, "SEC2 securescrub ucode HAL is NULL on this chip; no scrubber image\n");
++        return NV_ERR_NOT_SUPPORTED;
++    }
+
+     pBinArchive = ksec2GetBinArchiveSecurescrubUcode_HAL(pGpu, pKernelSec2);
+     NV_ASSERT_OR_RETURN(pBinArchive != NULL, NV_ERR_NOT_SUPPORTED);
+diff --git a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+--- a/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
++++ b/src/nvidia/src/kernel/gpu/gsp/kernel_gsp.c
+@@ -8731,8 +8731,28 @@
+         const NvU64 prescrubbedSize = kgspGetPrescrubbedTopFbSize(pGpu, pKernelGsp);
+         if (prescrubbedSize < NV_U64_MAX)
+         {
+-            const NvU64 maxScrubbedHeapSize = prescrubbedSize - (anteriorFbSize + posteriorFbSize);
+-            maxScrubbedHeapSizeMB = (NvU32)(maxScrubbedHeapSize >> 20);
++            const NvU64 reservedFbSize = anteriorFbSize + posteriorFbSize;
++
++            //
++            // Both sizes come from the WPR layout. A GSP boot retry can multiply
++            // the recovery margin, so the layout may legitimately ask for more
++            // than the pre-scrubbed region; the subtraction used to wrap and the
++            // NvU32 conversion then turned the limit into a huge value. Keep the
++            // limit at zero so the heap clamp refuses the impossible layout,
++            // and leave both inputs in the log.
++            //
++            if ((reservedFbSize < anteriorFbSize) || (reservedFbSize >= prescrubbedSize))
++            {
++                NV_PRINTF(LEVEL_ERROR,
++                          "pre-scrubbed 0x%llx B cannot hold reserved 0x%llx B (front 0x%llx + back 0x%llx); firmware heap limit is 0MB\n",
++                          prescrubbedSize, reservedFbSize, anteriorFbSize, posteriorFbSize);
++                maxScrubbedHeapSizeMB = 0;
++            }
++            else
++            {
++                const NvU64 maxScrubbedHeapSize = prescrubbedSize - reservedFbSize;
++                maxScrubbedHeapSizeMB = (NvU32)NV_MIN(maxScrubbedHeapSize >> 20, (NvU64)NV_U32_MAX);
++            }
+         }
+     }
+
