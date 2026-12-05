@@ -4303,6 +4303,57 @@ static unsigned nvmtl_desc_batch(void)
     }
     return (unsigned)n;
 }
+#define NVMTL_SHIFT_WIN (64u << 10)
+#define NVMTL_SHIFT_N   64
+typedef struct { void *src; size_t off, win; nvk_buffer buf; uint64_t used; } nvmtl_shiftwin;
+static nvmtl_shiftwin g_shift[NVMTL_SHIFT_N];
+static uint64_t g_shift_tick;
+static pthread_mutex_t g_shift_lock = PTHREAD_MUTEX_INITIALIZER;
+static int nvmtl_shift_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SHIFT_WIN"); on = !(e && e[0] == '0');
+        nvlog("vk: unaligned storage bindings read through an aligned %u KB window %s (NVMTL_SHIFT_WIN=%s)", (unsigned)(NVMTL_SHIFT_WIN >> 10), on ? "ON" : "OFF", e ? e : "unset"); }
+    return on;
+}
+/* Called with g_shift_lock held. Finds the window for (src, off), creating or evicting one. */
+static nvmtl_shiftwin *nvmtl_shift_locked(void *src, size_t off)
+{
+    for (int i = 0; i < NVMTL_SHIFT_N; i++)
+        if (g_shift[i].buf.buf && g_shift[i].src == src && g_shift[i].off == off) { g_shift[i].used = ++g_shift_tick; return &g_shift[i]; }
+    // Windows are never destroyed or reused for another key: a descriptor set built earlier still names this buffer,
+    // and the sets are cached. The table is a hard cap; past it the old path (dummy) applies and is logged.
+    int slot = -1;
+    for (int i = 0; i < NVMTL_SHIFT_N; i++) if (!g_shift[i].buf.buf) { slot = i; break; }
+    if (slot < 0) { static int said; if (!said++) nvlog("vk: unaligned window table full (%d) - further unaligned bindings read the dummy", NVMTL_SHIFT_N); return NULL; }
+    nvk_buffer nb;
+    if (nvmtl_vk_buffer_create(NVMTL_SHIFT_WIN, 0, &nb)) return NULL;
+    nvmtl_shiftwin *e = &g_shift[slot];
+    e->src = src; e->off = off; e->buf = nb; e->win = (size_t)NVMTL_SHIFT_WIN; e->used = ++g_shift_tick;
+    return e;
+}
+/* Find the window for a slot as last bound (for the descriptor writer); NULL when none was made. */
+static nvmtl_shiftwin *nvmtl_shift_find(void *src, size_t off)
+{
+    for (int i = 0; i < NVMTL_SHIFT_N; i++)
+        if (g_shift[i].buf.buf && g_shift[i].src == src && g_shift[i].off == off) return &g_shift[i];
+    return NULL;
+}
+/* Copy the window's bytes from the binding's offset into the scratch, ordered before the dispatch that reads it. */
+static void nvmtl_shift_capture(nvk_cmdbuf *c, nvmtl_shiftwin *e, size_t avail)
+{
+    if (!c || !c->cb || !e || !e->buf.buf) return;
+    size_t n = avail < (size_t)NVMTL_SHIFT_WIN ? avail : (size_t)NVMTL_SHIFT_WIN;
+    n &= ~(size_t)3;
+    if (n < 4) { e->win = 0; return; }
+    VkBufferCopy bc = { (VkDeviceSize)e->off, 0, (VkDeviceSize)n };
+    pvkCmdCopyBuffer(c->cb, (VkBuffer)e->src, (VkBuffer)e->buf.buf, 1, &bc);
+    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
+                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
+    e->win = n;
+}
+
 static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb);
 static VkDescriptorSet nvmtl_snapshot_set(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi)
 {
@@ -4420,8 +4471,17 @@ static VkDescriptorSet nvmtl_snapshot_set_md(nvk_cmdbuf *c, uint32_t which, uint
             else if (sl && sl->kind == NVMTL_SLOT_BUF && (sl->off % NVMTL_SSBO_ALIGN) == 0) {
                 bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)sl->h, sl->off, VK_WHOLE_SIZE }; pb = &bi[i];
             } else {
-                if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
-                pb = &dummyB;
+                int windowed = 0;
+                if (sl && sl->kind == NVMTL_SLOT_BUF) {
+                    pthread_mutex_lock(&g_shift_lock);
+                    nvmtl_shiftwin *e = nvmtl_shift_find(sl->h, sl->off);
+                    if (e && e->win >= 4) { bi[i] = (VkDescriptorBufferInfo){ (VkBuffer)e->buf.buf, 0, (VkDeviceSize)e->win }; pb = &bi[i]; windowed = 1; }
+                    pthread_mutex_unlock(&g_shift_lock);
+                }
+                if (!windowed) {
+                    if (sl && sl->kind == NVMTL_SLOT_BUF) { static int said; if (!said++) nvlog("vk: buffer slot %u is bound at offset %zu, not a multiple of %d — reachable only through the address table", i, sl->off, NVMTL_SSBO_ALIGN); }
+                    pb = &dummyB;
+                }
             }
         } else if (ty == VK_DESCRIPTOR_TYPE_SAMPLED_IMAGE) {
             const uint32_t k = i - NVMTL_NBUF; const int wantT = tb && ((tb[k >> 6] >> (k & 63)) & 1);
@@ -4579,11 +4639,29 @@ static VkDescriptorSet nvmtl_snapshot_set_c(nvk_cmdbuf *c, uint32_t which, const
     return s;
 }
 
+/* A storage descriptor's offset must be a multiple of minStorageBufferOffsetAlignment (NVK: 16), but a Metal app may bind
+   a buffer at any 4-byte offset: VFX (AvatarKit's Memoji) binds its morph tables at 8-byte offsets. A module that keeps
+   its descriptor (its index depends on memory it read) cannot be reached through the address table, so the descriptor
+   used to be skipped and the shader read the dummy - the morph silently did nothing (browInnerUp, mouthPucker,
+   eyeWide_L and the rest of the half of the blendshapes whose table offset is 8 mod 16). Copy the first window of the
+   binding into an aligned scratch buffer at every bind and point the descriptor at the scratch; reads past the window
+   keep the old behaviour (robust zeros). The window covers a sparse morph table many times over. */
 int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer *b, size_t offset)
 {
     if (index >= NVMTL_NBUF) { nvlog("bind buffer: index %u is outside [0,%d)", index, NVMTL_NBUF); return -1; }
     if (!b || !b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b ? b->size : 0); return -1; }
     nvmtl_hz_pend_res(c, b, 1, c->hzp_bskip);
+    // The descriptor keeps the app's address and offset for the address table; the scratch window is only what a
+    // descriptor-backed read sees (nvmtl_snapshot_set_m looks it up by the same key).
+    // A transfer must not be encoded inside an active render pass: graphics binds happen there, and the copy would
+    // be invalid (measured: the channel hung under heavy animoji animation). Compute binds, which is where the morph
+    // kernels live, are encoded outside a pass and take the window.
+    if ((offset % NVMTL_SSBO_ALIGN) && nvmtl_shift_on() && c && c->cb && !c->in_rp && !b->sparse) {
+        pthread_mutex_lock(&g_shift_lock);
+        nvmtl_shiftwin *e = nvmtl_shift_locked(b->buf, offset);
+        if (e) { e->win = (size_t)NVMTL_SHIFT_WIN; pthread_mutex_unlock(&g_shift_lock); nvmtl_shift_capture(c, e, b->size - offset); }
+        else pthread_mutex_unlock(&g_shift_lock);
+    }
     int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
     nvmtl_hz_pend_clear(c);
     if (!r) { nvmtl_bindtable *t = (nvmtl_bindtable *)c->table; nvmtl_slot *sl = &t->s[set][index]; uint64_t a = nvmtl_vk_buffer_address(b);
