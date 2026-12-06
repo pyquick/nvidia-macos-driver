@@ -107,7 +107,7 @@ pub extern "C" fn nvmtl_translate_set_kernel_stage_in(words: *const u32, count: 
     for i in 0..na as usize {
         let Some(&[attribute, buffer_index, offset, fmt]) = take(4) else { return 0 };
         let format = match fmt {
-            9 => F::UChar4Normalized, 14 => F::UShort3, 25 => F::Half2, 26 => F::Half3, 27 => F::Half4,
+            2 => F::UChar3, 9 => F::UChar4Normalized, 14 => F::UShort3, 25 => F::Half2, 26 => F::Half3, 27 => F::Half4,
             28 => F::Float, 29 => F::Float2, 30 => F::Float3, 31 => F::Float4,
             32 => F::Int, 33 => F::Int2, 34 => F::Int3, 35 => F::Int4,
             36 => F::UInt, 37 => F::UInt2, 38 => F::UInt3, 39 => F::UInt4,

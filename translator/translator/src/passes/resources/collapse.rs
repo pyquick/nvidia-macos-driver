@@ -2494,7 +2494,8 @@ fn load_stage_in_attribute(
     let int_class = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4 | F::UInt | F::UInt2 | F::UInt3 | F::UInt4);
     let signed_format = matches!(attribute.format, F::Int | F::Int2 | F::Int3 | F::Int4);
     let ushort3 = attribute.format == F::UShort3;
-    if !ushort3 && int_class != !want_float {
+    let uchar3 = attribute.format == F::UChar3;
+    if !ushort3 && !uchar3 && int_class != !want_float {
         return Err(format!(
             "kernel stage_in attribute {} is {:?} but the shader takes {}",
             attribute.attribute,
@@ -2548,6 +2549,32 @@ fn load_stage_in_attribute(
                 emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(words[0]), Operand::IdRef(mask)]),
                 emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(hi_word), Operand::IdRef(mask)]),
                 emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(words[1]), Operand::IdRef(mask)]),
+            ];
+            let sint_ty = ctx.ty_sint();
+            for r in raw {
+                let v = if want_float {
+                    emit(ctx, loads, Op::ConvertUToF, float_ty, vec![Operand::IdRef(r)])
+                } else if element_ty == uint_ty {
+                    r
+                } else if element_ty == sint_ty {
+                    emit(ctx, loads, Op::Bitcast, sint_ty, vec![Operand::IdRef(r)])
+                } else {
+                    emit(ctx, loads, Op::UConvert, element_ty, vec![Operand::IdRef(r)])
+                };
+                components.push(v);
+            }
+        }
+        F::UChar3 => {
+            // Three bytes in one little-endian word (b0, b1, b2); stride 4 leaves the high byte unused.
+            let mask = ctx.const_uint(0xff);
+            let shift8 = ctx.const_uint(8);
+            let shift16 = ctx.const_uint(16);
+            let hi = emit(ctx, loads, Op::ShiftRightLogical, uint_ty, vec![Operand::IdRef(words[0]), Operand::IdRef(shift8)]);
+            let top = emit(ctx, loads, Op::ShiftRightLogical, uint_ty, vec![Operand::IdRef(words[0]), Operand::IdRef(shift16)]);
+            let raw = [
+                emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(words[0]), Operand::IdRef(mask)]),
+                emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(hi), Operand::IdRef(mask)]),
+                emit(ctx, loads, Op::BitwiseAnd, uint_ty, vec![Operand::IdRef(top), Operand::IdRef(mask)]),
             ];
             let sint_ty = ctx.ty_sint();
             for r in raw {

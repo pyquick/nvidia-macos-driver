@@ -42,6 +42,7 @@ pub enum StageInFormat {
     Half3,
     Half4,
     UShort3,
+    UChar3,
     UChar4Normalized,
 }
 
@@ -51,6 +52,7 @@ impl StageInFormat {
             Self::Float | Self::Int | Self::UInt | Self::Half2 | Self::UChar4Normalized => 4,
             Self::Float2 | Self::Int2 | Self::UInt2 | Self::Half4 => 8,
             Self::Half3 | Self::UShort3 => 6,
+            Self::UChar3 => 3,
             Self::Float3 | Self::Int3 | Self::UInt3 => 12,
             Self::Float4 | Self::Int4 | Self::UInt4 => 16,
         }
