@@ -1057,14 +1057,18 @@ static void nvmtl_zero_flush(void) {
     nvk_cmdbuf c; unsigned n = 0; size_t bytes = 0;
     if (todo.count && nvmtl_vk_pre_open()) {
         for (NVMTLBuffer *b in todo) { const size_t w = b->_b.size & ~(size_t)3;
-            if (b->_b.buf && w && nvmtl_vk_pre_fill(&b->_b, 0, w, 0) == 0) { n++; bytes += w; gZeroTail += b->_b.size - w; } }
+            if (!__atomic_load_n(&b->_b.zero_pending, __ATOMIC_ACQUIRE)) continue;   // a write already initialized it
+            if (b->_b.buf && w && nvmtl_vk_pre_fill(&b->_b, 0, w, 0) == 0) { n++; bytes += w; gZeroTail += b->_b.size - w;
+                __atomic_store_n(&b->_b.zero_pending, 0, __ATOMIC_RELEASE); } }
         nvmtl_pre_release_hook = nvmtl_pre_release;
         nvmtl_vk_pre_hold((__bridge_retained void *)todo);
         const unsigned long long k = atomic_fetch_add(&gZeroGpuN, n); gZeroGpuB += bytes;
         if (!k || (k >> 12) != ((k + n) >> 12)) nvmtl_zero_census();
     } else if (todo.count && nvmtl_vk_cmd_begin(nvmtl_device_queue(), &c) == 0) {
         for (NVMTLBuffer *b in todo) { const size_t w = b->_b.size & ~(size_t)3;
-            if (b->_b.buf && w && nvmtl_vk_cmd_fill_buffer(&c, &b->_b, 0, w, 0) == 0) { n++; bytes += w; gZeroTail += b->_b.size - w; } }
+            if (!__atomic_load_n(&b->_b.zero_pending, __ATOMIC_ACQUIRE)) continue;   // a write already initialized it
+            if (b->_b.buf && w && nvmtl_vk_cmd_fill_buffer(&c, &b->_b, 0, w, 0) == 0) { n++; bytes += w; gZeroTail += b->_b.size - w;
+                __atomic_store_n(&b->_b.zero_pending, 0, __ATOMIC_RELEASE); } }
         if (nvmtl_vk_submit_wait(&c)) nvlog("zero-fill: GPU clear of %u Private buffers (%zu bytes) FAILED - they hold what VRAM held", n, bytes);
         else { const unsigned long long k = atomic_fetch_add(&gZeroGpuN, n); gZeroGpuB += bytes;
                if (!k || (k >> 12) != ((k + n) >> 12)) nvmtl_zero_census(); }
@@ -1109,6 +1113,7 @@ static void nvmtl_zero_new_buffer(NVMTLBuffer *b, NSUInteger len) {
         os_unfair_lock_lock(&gZeroLock);
         if (!gZeroOwed) gZeroOwed = [NSHashTable weakObjectsHashTable];
         @autoreleasepool { [gZeroOwed addObject:b]; }
+        __atomic_store_n(&b->_b.zero_pending, 1, __ATOMIC_RELEASE);
         atomic_store(&gZeroAny, 1);
         nvmtl_pre_submit_hook = nvmtl_presubmit;
         os_unfair_lock_unlock(&gZeroLock);

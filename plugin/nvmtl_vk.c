@@ -1804,6 +1804,7 @@ static int bpark_take(size_t size, int host_visible, nvk_buffer *out)
     if (hit < 0) return -1;
     *out = got; g_buf_made++;
     out->fresh = 0;   // recycled memory holds the last owner's bytes: it is cleared like any other
+    out->zero_pending = 0;   // an owed clear belonged to the previous owner's buffer object
     atomic_fetch_add(&g_bpark_reused, 1); bpark_census("reuse");
     return 0;
 }
@@ -3889,14 +3890,20 @@ void nvmtl_vk_emb_note(nvk_cmdbuf *c, uint32_t set, const void *fn, const uint64
     if (!fn || n > NVMTL_EMB_KEYMAX) { t->emb_fn[set] = NULL; return; }
     t->emb_fn[set] = fn; t->emb_gen[set] = t->texgen[set]; t->emb_n[set] = n; memcpy(t->emb_key[set], key, (size_t)n * 8);
 }
+// Ahead of the window code: a buffer bound once and moved with setBufferOffset: needs the same aligned scratch the
+// first bind got (see nvmtl_shift_rebind).
+static void nvmtl_shift_rebind(nvk_cmdbuf *c, void *h, size_t off, size_t avail);
 int nvmtl_vk_bind_buffer_offset(nvk_cmdbuf *c, uint32_t set, uint32_t index, size_t offset)
 {
     if (set > 1 || index >= NVMTL_NBUF || !c->table) return -1;
     nvmtl_bindtable *t = (nvmtl_bindtable *)c->table;
     if (t->s[set][index].kind != NVMTL_SLOT_BUF) return -1;
     if (offset >= t->s[set][index].size) { nvlog("buffer offset %zu exceeds buffer length %zu", offset, t->s[set][index].size); return -1; }
-    if (t->s[set][index].off != offset) { t->dirty[set] = 1; t->chg[set][index >> 6] |= 1ull << (index & 63); }
+    const int moved = t->s[set][index].off != offset;
+    if (moved) { t->dirty[set] = 1; t->chg[set][index >> 6] |= 1ull << (index & 63); }
     t->s[set][index].off = offset;
+    if (moved) nvmtl_shift_rebind(c, t->s[set][index].h, offset,
+                                  t->s[set][index].size > offset ? t->s[set][index].size - offset : 0);
     return 0;
 }
 
@@ -4303,9 +4310,13 @@ static unsigned nvmtl_desc_batch(void)
     }
     return (unsigned)n;
 }
-#define NVMTL_SHIFT_WIN (64u << 10)
 #define NVMTL_SHIFT_N   64
-typedef struct { void *src; size_t off, win; nvk_buffer buf; uint64_t used; } nvmtl_shiftwin;
+#define NVMTL_SHIFT_MAX (1024u << 10)
+/* The window only has to cover a sparse morph table (about 9 KiB for the largest Memoji); 16 KiB is the default so the
+   per-bind copy stays cheap - the pose picker animates continuously and copies every unaligned bind. NVMTL_SHIFT_KB tunes it. */
+static size_t nvmtl_shift_win(void) { static size_t n; if (!n) { const char *e = getenv("NVMTL_SHIFT_KB"); long kb = (e && *e) ? strtol(e, NULL, 10) : 16;
+    if (kb < 4) kb = 4; if (kb > (long)(NVMTL_SHIFT_MAX >> 10)) kb = (long)(NVMTL_SHIFT_MAX >> 10); n = (size_t)kb << 10; } return n; }
+typedef struct { void *src; size_t off, win; nvk_buffer buf; uint64_t used; void *last_cb; uint32_t last_begin; } nvmtl_shiftwin;
 static nvmtl_shiftwin g_shift[NVMTL_SHIFT_N];
 static uint64_t g_shift_tick;
 static pthread_mutex_t g_shift_lock = PTHREAD_MUTEX_INITIALIZER;
@@ -4313,7 +4324,7 @@ static int nvmtl_shift_on(void)
 {
     static int on = -1;
     if (on < 0) { const char *e = getenv("NVMTL_SHIFT_WIN"); on = !(e && e[0] == '0');
-        nvlog("vk: unaligned storage bindings read through an aligned %u KB window %s (NVMTL_SHIFT_WIN=%s)", (unsigned)(NVMTL_SHIFT_WIN >> 10), on ? "ON" : "OFF", e ? e : "unset"); }
+        nvlog("vk: unaligned storage bindings read through an aligned %u KB window %s (NVMTL_SHIFT_WIN=%s)", (unsigned)(nvmtl_shift_win() >> 10), on ? "ON" : "OFF", e ? e : "unset"); }
     return on;
 }
 /* Called with g_shift_lock held. Finds the window for (src, off), creating or evicting one. */
@@ -4326,10 +4337,11 @@ static nvmtl_shiftwin *nvmtl_shift_locked(void *src, size_t off)
     int slot = -1;
     for (int i = 0; i < NVMTL_SHIFT_N; i++) if (!g_shift[i].buf.buf) { slot = i; break; }
     if (slot < 0) { static int said; if (!said++) nvlog("vk: unaligned window table full (%d) - further unaligned bindings read the dummy", NVMTL_SHIFT_N); return NULL; }
+    const size_t wb = nvmtl_shift_win();
     nvk_buffer nb;
-    if (nvmtl_vk_buffer_create(NVMTL_SHIFT_WIN, 0, &nb)) return NULL;
+    if (nvmtl_vk_buffer_create(wb, 0, &nb)) return NULL;
     nvmtl_shiftwin *e = &g_shift[slot];
-    e->src = src; e->off = off; e->buf = nb; e->win = (size_t)NVMTL_SHIFT_WIN; e->used = ++g_shift_tick;
+    e->src = src; e->off = off; e->buf = nb; e->win = wb; e->used = ++g_shift_tick;
     return e;
 }
 /* Find the window for a slot as last bound (for the descriptor writer); NULL when none was made. */
@@ -4343,15 +4355,41 @@ static nvmtl_shiftwin *nvmtl_shift_find(void *src, size_t off)
 static void nvmtl_shift_capture(nvk_cmdbuf *c, nvmtl_shiftwin *e, size_t avail)
 {
     if (!c || !c->cb || !e || !e->buf.buf) return;
-    size_t n = avail < (size_t)NVMTL_SHIFT_WIN ? avail : (size_t)NVMTL_SHIFT_WIN;
+    // Copy at every bind. A dedupe per (buffer, offset) per command buffer assumed the app's data is final before the
+    // buffer is recorded; AvatarKit's pose previews reuse one morph buffer for several poses inside one command buffer,
+    // updating it between them (VFX's deformer computes write it), so the second and later binds served the first
+    // pose's table: those previews lost their deformation. The copy is 16 KiB and only for unaligned binds.
+    size_t cap = nvmtl_shift_win();
+    size_t n = avail < cap ? avail : cap;
     n &= ~(size_t)3;
     if (n < 4) { e->win = 0; return; }
+    // VFX's deformer computes write the morph tables in this command buffer; this copy reads them. A copy is a TRANSFER
+    // operation, and the compute->compute barrier in front of each dispatch does not order compute writes before it, so
+    // the window could capture the table as it was before the producer ran: the pose lost that part's deformation.
+    VkMemoryBarrier pre = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL,
+        VK_ACCESS_SHADER_WRITE_BIT | VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_TRANSFER_READ_BIT };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_COMPUTE_SHADER_BIT | VK_PIPELINE_STAGE_TRANSFER_BIT,
+                          VK_PIPELINE_STAGE_TRANSFER_BIT, 0, 1, &pre, 0, NULL, 0, NULL);
     VkBufferCopy bc = { (VkDeviceSize)e->off, 0, (VkDeviceSize)n };
     pvkCmdCopyBuffer(c->cb, (VkBuffer)e->src, (VkBuffer)e->buf.buf, 1, &bc);
-    VkMemoryBarrier mb = { VK_STRUCTURE_TYPE_MEMORY_BARRIER, NULL, VK_ACCESS_TRANSFER_WRITE_BIT,
-                           VK_ACCESS_MEMORY_READ_BIT | VK_ACCESS_MEMORY_WRITE_BIT };
-    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 1, &mb, 0, NULL, 0, NULL);
-    e->win = n;
+    // Buffer-scoped: a full memory barrier here stalled the whole queue for every unaligned bind.
+    VkBufferMemoryBarrier bb = { VK_STRUCTURE_TYPE_BUFFER_MEMORY_BARRIER, NULL,
+        VK_ACCESS_TRANSFER_WRITE_BIT, VK_ACCESS_SHADER_READ_BIT, VK_QUEUE_FAMILY_IGNORED, VK_QUEUE_FAMILY_IGNORED,
+        (VkBuffer)e->buf.buf, 0, VK_WHOLE_SIZE };
+    pvkCmdPipelineBarrier(c->cb, VK_PIPELINE_STAGE_TRANSFER_BIT, VK_PIPELINE_STAGE_ALL_COMMANDS_BIT, 0, 0, NULL, 1, &bb, 0, NULL);
+    e->win = n; e->last_cb = (void *)c; e->last_begin = c->begin_id;
+}
+/* A Metal buffer is often bound once and then moved with setBufferOffset:atIndex: between dispatches (VFX's morph
+   parts: one buffer, the part's table at a new offset each time). The offset update reached the bind table but not the
+   window: the descriptor then found no scratch for the new offset and bound the dummy, so every part after the first
+   read zeros and lost its deformation. Build and capture the window for the new offset here. */
+static void nvmtl_shift_rebind(nvk_cmdbuf *c, void *h, size_t off, size_t avail)
+{
+    if (!c || !c->cb || c->in_rp || !nvmtl_shift_on() || (off % NVMTL_SSBO_ALIGN) == 0) return;
+    pthread_mutex_lock(&g_shift_lock);
+    nvmtl_shiftwin *e = nvmtl_shift_locked(h, off);
+    if (e) { e->win = nvmtl_shift_win(); pthread_mutex_unlock(&g_shift_lock); nvmtl_shift_capture(c, e, avail); }
+    else pthread_mutex_unlock(&g_shift_lock);
 }
 
 static VkDescriptorSet nvmtl_snapshot_set_m(nvk_cmdbuf *c, uint32_t which, uint32_t stex_hi, const uint64_t *mask, const uint64_t *tb);
@@ -4650,6 +4688,16 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
 {
     if (index >= NVMTL_NBUF) { nvlog("bind buffer: index %u is outside [0,%d)", index, NVMTL_NBUF); return -1; }
     if (!b || !b->buf || offset >= b->size) { nvlog("bind buffer: offset %zu outside length %zu", offset, b ? b->size : 0); return -1; }
+    // A clear owed on a fresh Private buffer used to wait for the NEXT submit's prologue. If this buffer's first use is
+    // encoded before that prologue is submitted (submit-ahead parts), the clear ran after the use and after any write
+    // the app made in this command buffer: VFX's morph tables read as zeros and the pose lost that deformation. The
+    // first bind outside a render pass now pays the clear here, in this command buffer, ahead of the use. Inside a pass
+    // a fill is not legal, so those keep the prologue.
+    if (__atomic_load_n(&b->zero_pending, __ATOMIC_ACQUIRE) && c && c->cb && !c->in_rp) {
+        const size_t zw = b->size & ~(size_t)3;
+        if (zw) nvmtl_vk_cmd_fill_buffer(c, b, 0, zw, 0);
+        __atomic_store_n(&b->zero_pending, 0, __ATOMIC_RELEASE);
+    }
     nvmtl_hz_pend_res(c, b, 1, c->hzp_bskip);
     // The descriptor keeps the app's address and offset for the address table; the scratch window is only what a
     // descriptor-backed read sees (nvmtl_snapshot_set_m looks it up by the same key).
@@ -4659,7 +4707,7 @@ int nvmtl_vk_bind_buffer(nvk_cmdbuf *c, uint32_t set, uint32_t index, nvk_buffer
     if ((offset % NVMTL_SSBO_ALIGN) && nvmtl_shift_on() && c && c->cb && !c->in_rp && !b->sparse) {
         pthread_mutex_lock(&g_shift_lock);
         nvmtl_shiftwin *e = nvmtl_shift_locked(b->buf, offset);
-        if (e) { e->win = (size_t)NVMTL_SHIFT_WIN; pthread_mutex_unlock(&g_shift_lock); nvmtl_shift_capture(c, e, b->size - offset); }
+        if (e) { e->win = nvmtl_shift_win(); pthread_mutex_unlock(&g_shift_lock); nvmtl_shift_capture(c, e, b->size - offset); }
         else pthread_mutex_unlock(&g_shift_lock);
     }
     int r = nvmtl_bind_slot(c, set, index, NVMTL_SLOT_BUF, b->buf, offset);
@@ -11561,6 +11609,17 @@ int nvmtl_vk_cmd_copy_buffer(nvk_cmdbuf *c, nvk_buffer *src, size_t srcOff, nvk_
 {
     if (!size) return 0;
     if (srcOff > src->size || size > src->size-srcOff || dstOff > dst->size || size > dst->size-dstOff) return -1;
+    // A clear owed on a fresh Private buffer is deferred to the next submit's prologue, but this buffer's first write can
+    // be encoded into a part that is submitted ahead of that prologue: the clear would then run AFTER the write and wipe
+    // it (VFX's morph table: 110,464 bytes copied in, cleared to zero, every pose neutral). A copy that replaces the
+    // whole buffer settles the debt itself; any other write is preceded here by the clear, in this command buffer.
+    if (__atomic_load_n(&dst->zero_pending, __ATOMIC_ACQUIRE)) {
+        if (dstOff != 0 || size < dst->size) {
+            const size_t w = dst->size & ~(size_t)3;
+            if (w) nvmtl_vk_cmd_fill_buffer(c, dst, 0, w, 0);
+        }
+        __atomic_store_n(&dst->zero_pending, 0, __ATOMIC_RELEASE);
+    }
     nvmtl_vk_cmd_barrier(c);
     VkBufferCopy bc = { srcOff, dstOff, size };
     pvkCmdCopyBuffer(c->cb, (VkBuffer)src->buf, (VkBuffer)dst->buf, 1, &bc);

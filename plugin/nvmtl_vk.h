@@ -23,6 +23,9 @@ typedef struct { void *buf; void *mem; void *map; size_t size; size_t alloc; int
                  int fresh; /* host-visible memory from its own vkAllocateMemory: zeroed by the kernel, never recycled */
                  uint64_t parked_ns; /* when the buffer park took it (CLOCK_UPTIME_RAW) */  void *lost_mem; int bind_lost;
                  uint8_t hz_ut; /* hazard model: 0 not yet known, 1 tracked, 2 untracked (Metal hazardTrackingMode) */
+                 uint8_t zero_pending; /* a GPU clear is owed before first use (NVMTLObjects zero_new_buffer); a write that
+                                          initializes the whole buffer, or a fill encoded in the writer's command buffer,
+                                          settles it - the deferred clear must never land after a write it was to precede */
                  uint8_t sync_free; /* 1 when caller owns a _hostDealloc block: DMA unpin must finish synchronously */ } nvk_buffer;
 #include "nvmtl_sample_positions.h"
 #include "nvmtl_fault_context.h"
