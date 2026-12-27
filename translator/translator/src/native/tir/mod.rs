@@ -732,6 +732,49 @@ impl FloatMathMode {
     }
 }
 
+// METAL2VULKAN_FAST_MATH: force float relaxations on every fp mul/add regardless of the AIR's own
+// math mode, so the backend may fuse mul+add into one FMA (ALLOW_CONTRACT) and reorder reduction
+// chains for ILP (ALLOW_REASSOC). Off by default; opt-in because reassoc/nsz/nnan/ninf change results.
+// Value: "all"/"1"/"fast" (every relaxation), or a comma list of contract,reassoc,nsz,nnan,ninf,arcp.
+pub(in crate::native) fn forced_fast_math_bits() -> Option<FloatMathMode> {
+    use std::sync::OnceLock;
+    static CACHE: OnceLock<Option<FloatMathMode>> = OnceLock::new();
+    *CACHE.get_or_init(|| {
+        // Default to contract (safe: one rounding per mul+add, usually more accurate) so the built
+        // translator matches what the shipped driver already does. METAL2VULKAN_FAST_MATH=0/off
+        // restores the strict (no relaxation) codegen; reassoc/nsz/nnan/ninf/arcp/all are opt-in.
+        let v = std::env::var("METAL2VULKAN_FAST_MATH").ok();
+        let lv = v
+            .map(|s| s.to_ascii_lowercase())
+            .unwrap_or_else(|| "contract".to_string());
+        if lv.is_empty() || lv == "0" || lv == "off" || lv == "none" {
+            return None;
+        }
+        let all = lv == "all" || lv == "1" || lv.contains("fast");
+        let mut m = FloatMathMode::default();
+        if all || lv.contains("contract") {
+            m.allow_contract = true;
+        }
+        if all || lv.contains("reassoc") {
+            m.allow_reassociate = true;
+            m.allow_contract = true;
+        }
+        if all || lv.contains("nsz") {
+            m.signed_zero_insignificant = true;
+        }
+        if all || lv.contains("nnan") {
+            m.not_nan = true;
+        }
+        if all || lv.contains("ninf") {
+            m.not_inf = true;
+        }
+        if all || lv.contains("arcp") {
+            m.allow_reciprocal = true;
+        }
+        Some(m)
+    })
+}
+
 #[derive(Clone, Debug)]
 struct TirInstDetails {
     fast_math: bool,

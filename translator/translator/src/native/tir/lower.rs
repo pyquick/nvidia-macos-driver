@@ -377,8 +377,25 @@ pub(in crate::native) fn push_inst_line(
         .next()
         .unwrap_or("")
         .to_string();
-    let fast_math = rhs_of(line).split_whitespace().nth(1) == Some("fast");
-    let float_math_mode = granted_float_relaxations(rhs_of(line));
+    let (fast_math, float_math_mode) = {
+        let mut fast_math = rhs_of(line).split_whitespace().nth(1) == Some("fast");
+        let mut fmm = granted_float_relaxations(rhs_of(line));
+        if let Some(forced) = super::forced_fast_math_bits() {
+            fast_math = true;
+            match fmm.as_mut() {
+                Some(m) => {
+                    m.not_nan |= forced.not_nan;
+                    m.not_inf |= forced.not_inf;
+                    m.signed_zero_insignificant |= forced.signed_zero_insignificant;
+                    m.allow_reciprocal |= forced.allow_reciprocal;
+                    m.allow_contract |= forced.allow_contract;
+                    m.allow_reassociate |= forced.allow_reassociate;
+                }
+                None => fmm = Some(forced),
+            }
+        }
+        (fast_math, fmm)
+    };
     let alloca_ty = if opcode == "alloca" {
         resolve_alloca_ty(line)
     } else {
