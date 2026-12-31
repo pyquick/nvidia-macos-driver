@@ -448,6 +448,17 @@ static int nvmtl_skip_empty_on(void) {
         NVMTLTexture *r = s->_parent ? s->_parent : s;
         if (after == 1 || (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1))) _scheduleAfterPublish = YES;
     }
+    // The presented drawable is what a reader samples next, and a copy can only be appended while this command
+    // buffer is open: ask for its twins now. Other surfaces are asked for by the reader on first use.
+    for (NVMTLTexture *ts in part->surfaces) {
+        NVMTLTexture *r = ts->_parent ? ts->_parent : ts;
+        if (drawable && r == drawable && r->_surf) nvmtl_twin_request(r->_surf);
+        unsigned long long tseq = 0; unsigned tslot = 0;
+        if (nvmtl_twin_encode(ts, &part->commands, &tseq, &tslot)) {
+            if (!_twinPubs) _twinPubs = [NSMutableArray new];
+            [_twinPubs addObject:@[ts, @(tseq), @(tslot)]];
+        }
+    }
     part->scratch = [_scratch copy]; part->signalEvent = event; part->value = value;
     part->encoders = _nEnc - _nEncSealed; _nEncSealed = _nEnc;
     if (_g79Sig.count) { part->signals = [_g79Sig copy]; [_g79Sig removeAllObjects]; }
@@ -581,6 +592,13 @@ static int nvmtl_skip_empty_on(void) {
     if (!error && _gpuTimingSeen && !_gpuTimingInvalid)
         (void)nvmtl_vk_interval_seconds(&_gpuTiming, &deviceStart, &deviceEnd);
     nvmtl_surface_finish_writes(self);
+    // Twin completion goes out before the live tag says done: a reader that sees the surface complete must also
+    // find the matching copy, or it binds the previous frame.
+    if (!error && _twinPubs.count) {
+        for (NSArray *pub in _twinPubs)
+            nvmtl_twin_done((NVMTLTexture *)pub[0], [pub[1] unsignedLongLongValue], [pub[2] unsignedIntValue]);
+    }
+    _twinPubs = nil;
     nvmtl_busy_mark_done(self);
     [_completionCondition lock];
     _gpuStart = deviceStart; _gpuEnd = deviceEnd;

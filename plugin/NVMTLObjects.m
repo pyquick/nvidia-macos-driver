@@ -1510,9 +1510,300 @@ static void nvmtl_surface_overwrite_recorded(NVMTLCommandBuffer *cb, NVMTLTextur
 }
 static BOOL nvmtl_surface_pending_write(NVMTLCommandBuffer *cb, NVMTLTexture *t);
 static BOOL nvmtl_surfin_reader_only(NVMTLTexture *r);
+// --- Published twins ---
+// WindowServer samples an application's window layers in its own command buffers, with no queue dependency on the
+// application's GPU work. The busy tag (NVMTLDevice.m) says when a surface is in flight, but the previous wait was
+// 10 ms: a frame that took longer was sampled half-written, and the window flickered. A writer now copies each
+// completed frame of a drawable into one of NVMTL_TWIN_SLOTS global IOSurfaces ("twins"), tagged complete when its
+// command buffer completes; a reader samples a complete copy. A reader claims the copy it samples and clears the
+// claim at its own command buffer's completion, and a writer never picks a claimed slot, so no copy is overwritten
+// while it is being read. Twins are made on demand (a reader sets NVMTLSurfaceTwinWant on the surface; the presented
+// drawable is asked for at seal, because a copy can only be appended while the command buffer that drew it is open).
+// NVMTL_SURFACE_TWIN=0 turns the mechanism off; NVMTL_TWIN_MAX_MB (default 512) caps the twin memory of a process.
+// TWIN-PROTOCOL-BEGIN - tools/test_surface_twin_order.py compiles this block on its own.
+#include <errno.h>
+#include <signal.h>
+static CFStringRef nvmtl_twin_key(int slot)
+{
+    return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLSurfaceTwin%d"), slot & (NVMTL_TWIN_SLOTS - 1));
+}
+static CFStringRef nvmtl_twin_claim_key(void) { return CFSTR("NVMTLSurfaceTwinClaim"); }
+typedef struct { int32_t pid; int32_t pad; uint64_t stamp; uint64_t token; } nvmtl_twin_claim;
+static int nvmtl_twin_claim_read(IOSurfaceRef twin, nvmtl_twin_claim *out)
+{
+    if (!twin || !out) return 0;
+    CFTypeRef v = IOSurfaceCopyValue(twin, nvmtl_twin_claim_key());
+    const int ok = v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof *out;
+    if (ok) memcpy(out, CFDataGetBytePtr((CFDataRef)v), sizeof *out);
+    if (v) CFRelease(v);
+    return ok;
+}
+static void nvmtl_twin_claim_write(IOSurfaceRef twin, const nvmtl_twin_claim *c)
+{
+    if (!twin) return;
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)c, sizeof *c);
+    if (d) { IOSurfaceSetValue(twin, nvmtl_twin_claim_key(), d); CFRelease(d); }
+}
+// A claim left by a reader that was killed or crashed must not keep the slot out of use for ever.
+static int nvmtl_twin_claim_live(const nvmtl_twin_claim *c, uint64_t now)
+{
+    if (c->pid == 0) return 0;
+    if (c->stamp && now > c->stamp && now - c->stamp > 2000000000ull) return 0;
+    if (kill(c->pid, 0) != 0 && errno != EPERM) return 0;
+    return 1;
+}
+static int nvmtl_twin_claimed(IOSurfaceRef twin)
+{
+    nvmtl_twin_claim c;
+    if (!nvmtl_twin_claim_read(twin, &c)) return 0;
+    return nvmtl_twin_claim_live(&c, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+}
+// The writer's choice: round robin from `next` over the slots no reader holds.
+static int nvmtl_twin_pick(unsigned next, unsigned claimed_mask)
+{
+    for (int k = 0; k < NVMTL_TWIN_SLOTS; k++) {
+        const int i = (int)((next + (unsigned)k) & (NVMTL_TWIN_SLOTS - 1));
+        if (!(claimed_mask & (1u << i))) return i;
+    }
+    return -1;
+}
+// The reader's choice: the newest slot whose copy completed. A slot with a copy in flight is not a frame.
+static int nvmtl_twin_best(const uint64_t *seq, unsigned done_mask)
+{
+    int best = -1; uint64_t best_seq = 0;
+    for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) {
+        if (!(done_mask & (1u << i))) continue;
+        if (best < 0 || seq[i] >= best_seq) { best = i; best_seq = seq[i]; }
+    }
+    return best;
+}
+// TWIN-PROTOCOL-END
+static int nvmtl_twin_on(void)
+{
+    static int on = -1;
+    if (on < 0) { const char *e = getenv("NVMTL_SURFACE_TWIN"); on = !(e && e[0] == '0'); }
+    return on;
+}
+static unsigned long long nvmtl_twin_budget(void)
+{
+    static unsigned long long b;
+    if (!b) { const char *e = getenv("NVMTL_TWIN_MAX_MB"); unsigned long long mb = (e && *e) ? strtoull(e, NULL, 0) : 512; b = (mb ? mb : 512) << 20; }
+    return b;
+}
+static void nvmtl_twin_request(IOSurfaceRef surf)
+{
+    if (!surf) return;
+    CFTypeRef v = IOSurfaceCopyValue(surf, CFSTR("NVMTLSurfaceTwinWant"));
+    if (v) { CFRelease(v); return; }
+    CFDataRef one = CFDataCreate(NULL, (const UInt8 *)"1", 1);
+    if (one) { IOSurfaceSetValue(surf, CFSTR("NVMTLSurfaceTwinWant"), one); CFRelease(one); }
+}
+static int nvmtl_twin_wanted(IOSurfaceRef surf)
+{
+    if (!surf) return 0;
+    CFTypeRef v = IOSurfaceCopyValue(surf, CFSTR("NVMTLSurfaceTwinWant"));
+    if (v) { CFRelease(v); return 1; }
+    return 0;
+}
+static _Atomic unsigned long long g_twin_bytes;
+static int nvmtl_twin_writer_ok(NVMTLTexture *r)
+{
+    if (!nvmtl_twin_on() || !r || r->_isTwin || r->_parent || !r->_surf || !r->_vramOn || r->_vramMulti) return 0;
+    if (IOSurfaceGetPlaneCount(r->_surf) > 1 || r->_plane != 0) return 0;
+    nvk_image *im = &r->_i;
+    if (!im->img || im->bpp != 4 || im->mtl_type != 2 || (im->layers ? im->layers : 1) != 1 || (im->mips ? im->mips : 1) != 1) return 0;
+    if (im->w < 64 || im->h < 64) return 0;
+    const char *me = getprogname();
+    return !(me && !strcmp(me, "WindowServer"));   // the reader never publishes
+}
+static int nvmtl_twin_make(NVMTLTexture *r, int slot)
+{
+    nvk_image *im = &r->_i;
+    const size_t pitch = IOSurfaceGetBytesPerRow(r->_surf), bytes = pitch * im->h;
+    if (!pitch || !im->h || bytes > (64ull << 20)) return -1;
+    NSDictionary *p = @{ (id)kIOSurfaceWidth:@(im->w), (id)kIOSurfaceHeight:@(im->h),
+                         (id)kIOSurfacePixelFormat:@(IOSurfaceGetPixelFormat(r->_surf)), (id)kIOSurfaceBytesPerRow:@(pitch),
+                         (id)kIOSurfaceBytesPerElement:@(IOSurfaceGetBytesPerElement(r->_surf) ?: 4), (id)kIOSurfaceIsGlobal:@YES };
+    IOSurfaceRef twin = IOSurfaceCreate((__bridge CFDictionaryRef)p);
+    if (!twin) return -1;
+    nvk_buffer nb;
+    if (nvmtl_vk_surface_vram((uint32_t)IOSurfaceGetID(twin), 0, bytes, &nb)) { CFRelease(twin); return -1; }
+    int32_t idv = (int32_t)IOSurfaceGetID(twin);
+    CFNumberRef idn = CFNumberCreate(NULL, kCFNumberSInt32Type, &idv);
+    CFStringRef key = nvmtl_twin_key(slot);
+    IOSurfaceSetValue(r->_surf, key, idn);
+    CFRelease(key); CFRelease(idn);
+    atomic_fetch_add(&g_twin_bytes, bytes);
+    r->_twinBytes += bytes;
+    r->_twinSurf[slot & (NVMTL_TWIN_SLOTS - 1)] = twin;
+    r->_twinBuf[slot & (NVMTL_TWIN_SLOTS - 1)] = nb;
+    static unsigned said; if (said++ < 8 || said % 2000 == 0)
+        nvlog("published twins: surface %u -> %u (%ux%u, %zu bytes)", (unsigned)IOSurfaceGetID(r->_surf),
+              (unsigned)IOSurfaceGetID(twin), im->w, im->h, bytes);
+    return 0;
+}
+static int nvmtl_twin_ensure(NVMTLTexture *r)
+{
+    int have = 1;
+    for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) if (!r->_twinSurf[i]) have = 0;
+    if (have) return 1;
+    if (r->_twinTried) return 0;
+    const size_t bytes = IOSurfaceGetBytesPerRow(r->_surf) * r->_i.h;
+    if (atomic_load(&g_twin_bytes) + NVMTL_TWIN_SLOTS * bytes > nvmtl_twin_budget()) {
+        static unsigned said; if (said++ < 4)
+            nvlog("published twins: the %llu MB per-process cap is reached - surface %u keeps the wait path",
+                  nvmtl_twin_budget() >> 20, (unsigned)IOSurfaceGetID(r->_surf));
+        return 0;   // not tried: the cap can free up when other textures go
+    }
+    r->_twinTried = YES;
+    for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) {
+        if (nvmtl_twin_make(r, i)) {
+            for (int k = 0; k < i; k++) { nvmtl_vk_buffer_destroy(&r->_twinBuf[k]); CFRelease(r->_twinSurf[k]); r->_twinSurf[k] = NULL; }
+            if (r->_twinBytes) { atomic_fetch_sub(&g_twin_bytes, r->_twinBytes); r->_twinBytes = 0; }
+            static unsigned said; if (said++ < 4) nvlog("published twins: allocation failed for surface %u", (unsigned)IOSurfaceGetID(r->_surf));
+            return 0;
+        }
+    }
+    return 1;
+}
+// At seal: pick an unclaimed slot, tag it in flight, append the copy into this part's command buffer. Returns the
+// copy's sequence and slot, which the command buffer completes when all of its parts have executed.
+static int nvmtl_twin_encode(NVMTLTexture *r, nvk_cmdbuf *c, unsigned long long *seq, unsigned *slot_out)
+{
+    if (!c || c->in_rp || !nvmtl_twin_writer_ok(r)) return 0;
+    if (!r->_twinSurf[0] && !nvmtl_twin_wanted(r->_surf)) return 0;   // no reader has asked for this surface yet
+    if (!nvmtl_twin_ensure(r)) return 0;
+    unsigned claimed = 0;
+    for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) if (nvmtl_twin_claimed(r->_twinSurf[i])) claimed |= 1u << i;
+    const int pick = nvmtl_twin_pick(r->_twinNext, claimed);
+    if (pick < 0) return 0;
+    static _Atomic unsigned long long g_twin_seq;
+    const unsigned long long s = atomic_fetch_add(&g_twin_seq, 1) + 1;
+    IOSurfaceRef slot = r->_twinSurf[pick];
+    nvmtl_busy_write(slot, 0, s, 0);
+    // A reader claimed it in between: leave the tag in flight. The copy is not appended, so the slot must not be
+    // reported complete with this sequence; the next publish overwrites the tag.
+    if (nvmtl_twin_claimed(slot)) return 0;
+    size_t bytes = (size_t)IOSurfaceGetBytesPerRow(r->_surf) * r->_i.h;
+    if (bytes > r->_vramBuf.size) bytes = r->_vramBuf.size;
+    if (bytes > r->_twinBuf[pick].size) bytes = r->_twinBuf[pick].size;
+    nvmtl_vk_cmd_barrier(c);
+    if (nvmtl_vk_cmd_copy_buffer(c, &r->_vramBuf, 0, &r->_twinBuf[pick], 0, bytes)) {
+        static unsigned said; if (said++ < 4) nvlog("published twins: copy of surface %u failed (%zu bytes)", (unsigned)IOSurfaceGetID(r->_surf), bytes);
+        return 0;   // the tag stays in flight: no completion will be claimed for this slot
+    }
+    nvmtl_vk_cmd_barrier(c);
+    r->_twinNext = (unsigned)((pick + 1) & (NVMTL_TWIN_SLOTS - 1));
+    if (seq) *seq = s;
+    if (slot_out) *slot_out = (unsigned)pick;
+    return 1;
+}
+// Only the slot the copy went to becomes complete, and only while its tag still carries this copy's sequence: a
+// newer publish of the same slot has its own completion to wait for.
+static void nvmtl_twin_done(NVMTLTexture *r, unsigned long long seq, unsigned slot)
+{
+    if (!r) return;
+    IOSurfaceRef ts = r->_twinSurf[slot & (NVMTL_TWIN_SLOTS - 1)];
+    nvmtl_busy_tag t;
+    if (!ts || !nvmtl_busy_read(ts, 0, &t) || t.seq != seq) return;
+    nvmtl_busy_write(ts, 0, seq, 1);
+}
+// Reader: a twin is an ordinary global IOSurface; wrap it in a texture with the drawable's format and layout.
+static NVMTLTexture *nvmtl_twin_wrap(NVMTLTexture *r, IOSurfaceRef surf)
+{
+    NVMTLTexture *tw = [NVMTLTexture new];
+    tw->_isTwin = YES; tw->_ropt = r->_ropt; tw->_fmt = r->_fmt;
+    tw->_surf = (IOSurfaceRef)CFRetain(surf); tw->_surfOwned = YES; tw->_plane = 0;
+    tw->_q = nvmtl_device_queue();
+    if (nvmtl_surface_image_create(tw, surf, 0, r->_i.w, r->_i.h, r->_i.fmt, r->_i.bpp, 0, 0)) return nil;
+    tw->_stex = tw->_i.storage == 1;
+    tw->_usage = MTLTextureUsageShaderRead;
+    return tw;
+}
+// Reader: 1 when a twin was bound for this bind, -1 to use the live surface. The choice is frozen per texture per
+// command buffer: a texture bound more than once in one composite must sample one frame, not parts of two.
+static int nvmtl_twin_select(NVMTLCommandBuffer *cb, NVMTLTexture *r)
+{
+    if (!nvmtl_twin_on() || r->_isTwin || r->_parent || !r->_surf) return -1;
+    static _Atomic unsigned long long g_twin_token;
+    if (!cb->_twinToken) cb->_twinToken = atomic_fetch_add(&g_twin_token, 1) + 1;
+    const uint64_t token = cb->_twinToken;
+    if (r->_twinCbToken == token) {
+        if (r->_twinCbMode == 1) {
+            const id tw = r->_twinTexes.count > r->_twinCbSel ? r->_twinTexes[r->_twinCbSel] : nil;
+            if (tw && tw != [NSNull null]) {
+                r->_twinSel = r->_twinCbSel; r->_twinActive = YES;
+                nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, [(NVMTLTexture *)tw nvi], 0);
+                return 1;
+            }
+        }
+        r->_twinActive = NO;
+        return -1;
+    }
+    r->_twinCbToken = token; r->_twinCbMode = 2; r->_twinActive = NO;
+    nvmtl_busy_tag t;
+    if (!nvmtl_busy_read(r->_surf, 0, &t) || t.pid == getpid()) return -1;   // our own write, or no writer tag: live
+    nvmtl_twin_request(r->_surf);   // ask even when the writer is complete now: a sealed frame cannot carry a copy
+    if (!r->_twinTexes) r->_twinTexes = [NSMutableArray new];
+    unsigned found = 0, done = 0; uint64_t seq[NVMTL_TWIN_SLOTS] = {0};
+    for (int slot = 0; slot < NVMTL_TWIN_SLOTS; slot++) {
+        CFStringRef key = nvmtl_twin_key(slot); CFTypeRef v = IOSurfaceCopyValue(r->_surf, key); CFRelease(key);
+        int32_t idv = 0;
+        if (v && CFGetTypeID(v) == CFNumberGetTypeID()) CFNumberGetValue((CFNumberRef)v, kCFNumberSInt32Type, &idv);
+        if (v) CFRelease(v);
+        while (r->_twinTexes.count <= (NSUInteger)slot) [r->_twinTexes addObject:[NSNull null]];
+        const id cached = r->_twinTexes[slot];
+        NVMTLTexture *tw = cached != [NSNull null] ? (NVMTLTexture *)cached : nil;
+        // The writer publishes new surfaces when it recreates the texture: follow the published values.
+        if (tw && (idv <= 0 || (int32_t)IOSurfaceGetID(tw->_surf) != idv)) { r->_twinTexes[slot] = [NSNull null]; tw = nil; }
+        if (!tw && idv > 0) {
+            IOSurfaceRef twin = IOSurfaceLookup((IOSurfaceID)idv);
+            tw = twin ? nvmtl_twin_wrap(r, twin) : nil;
+            if (twin) CFRelease(twin);
+            r->_twinTexes[slot] = tw ? (id)tw : (id)[NSNull null];
+        }
+        if (!tw) continue;
+        found |= 1u << slot;
+        nvmtl_busy_tag tt;
+        if (nvmtl_busy_read(tw->_surf, 0, &tt) && tt.done) { done |= 1u << slot; seq[slot] = tt.seq; }
+    }
+    const int best = nvmtl_twin_best(seq, done);
+    if (best < 0) {
+        static unsigned said; if (!found && said++ < 8)
+            nvlog("published twins: surface %u is mid-write but has no complete copy yet", (unsigned)IOSurfaceGetID(r->_surf));
+        return -1;
+    }
+    NVMTLTexture *tw = r->_twinTexes[best];
+    // Claim the slot, then re-check that it is still complete: from here the writer skips it until this command
+    // buffer completes and the handler below clears the claim.
+    static _Atomic unsigned long long g_twin_claim;
+    nvmtl_twin_claim claim = { (int32_t)getpid(), 0, clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW), atomic_fetch_add(&g_twin_claim, 1) + 1 };
+    nvmtl_twin_claim_write(tw->_surf, &claim);
+    nvmtl_busy_tag tt;
+    if (!nvmtl_busy_read(tw->_surf, 0, &tt) || !tt.done) { nvmtl_twin_claim zero = {0}; nvmtl_twin_claim_write(tw->_surf, &zero); return -1; }
+    const int32_t twin_id = (int32_t)IOSurfaceGetID(tw->_surf);
+    [cb addCompletedHandler:^(id b) {
+        (void)b;
+        IOSurfaceRef ts = IOSurfaceLookup((IOSurfaceID)twin_id);
+        if (!ts) return;
+        nvmtl_twin_claim cur;
+        if (nvmtl_twin_claim_read(ts, &cur) && cur.token == claim.token && cur.pid == claim.pid) {
+            nvmtl_twin_claim zero = {0}; nvmtl_twin_claim_write(ts, &zero);
+        }
+        CFRelease(ts);
+    }];
+    r->_twinSel = (unsigned)best; r->_twinActive = YES;
+    r->_twinCbMode = 1; r->_twinCbSel = (unsigned)best;
+    nvmtl_vk_cmd_prepare_sampled_image(&cb->_c, [tw nvi], 0);
+    return 1;
+}
 static void nvmtl_surface_in_for_cb_mode(NVMTLCommandBuffer *cb, NVMTLTexture *t, BOOL renderTargetLoad) {
     if (!t) return;
     NVMTLTexture *r = t->_parent ? t->_parent : t;
+    // Sampling a surface another process is writing: bind its published complete copy instead of the surface the
+    // writer is overwriting. A render target load reads the live surface, never a copy.
+    if (!renderTargetLoad && cb && r->_surf && nvmtl_twin_select(cb, r) == 1) return;
+    r->_twinActive = NO;
     if (cb && r->_surf && [cb->_surfOverwrites containsObject:r]) return;
     // A prior committed buffer defines this GPU backing's contents.
     // Importing the old CPU surface here would run ahead of this buffer and
@@ -1665,8 +1956,13 @@ unsigned long long nvmtl_tex_objs_released(void) { return nvmtl_tex_objs_gone; }
     MTLResourceID rid; rid._impl = _resid; return rid;
 }
 extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
-- (nvk_image *)nvi { return _parent ? [_parent nvi] : &_i; }
+- (nvk_image *)nvi { if (_parent) return [_parent nvi];
+    if (_twinActive && _twinTexes) { const id tw = _twinTexes.count > _twinSel ? _twinTexes[_twinSel] : nil;
+        if (tw && tw != [NSNull null]) return [(NVMTLTexture *)tw nvi]; }
+    return &_i; }
 - (void *)nvview {
+    if (_twinActive && _twinTexes) { const id tw = _twinTexes.count > _twinSel ? _twinTexes[_twinSel] : nil;
+        if (tw && tw != [NSNull null]) return [(NVMTLTexture *)tw nvview]; }
     nvk_image *image = [self nvi];
     if (image->fmt == VK_FORMAT_D16_UNORM_S8_UINT || image->fmt == VK_FORMAT_D24_UNORM_S8_UINT || image->fmt == VK_FORMAT_D32_SFLOAT_S8_UINT) {
         uint32_t format = 0, aspect = 0;
@@ -1680,7 +1976,9 @@ extern int nvmtl_depthfmt_public(MTLPixelFormat, uint32_t *, uint32_t *);
     }
     return _ownView ? _ownView : image->view;
 }
-- (void *)nvsampleview { return _swzView ? _swzView : [self nvview]; }
+- (void *)nvsampleview { if (_twinActive && _twinTexes) { const id tw = _twinTexes.count > _twinSel ? _twinTexes[_twinSel] : nil;
+        if (tw && tw != [NSNull null]) return [(NVMTLTexture *)tw nvsampleview]; }
+    return _swzView ? _swzView : [self nvview]; }
 /* MTLTextureDescriptor.swizzle applies when the texture is sampled or read, not to attachments or shader writes, so it
  * gets a view of its own for the sampled binds and the identity view stays for everything else. IconServices hands
  * gray + alpha image layers over as RG8 with swizzle (r, r, r, g); with the swizzle dropped, alpha landed in green. */
@@ -1716,6 +2014,13 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d) {
     if (!_parent && _bparkable && _backBuf && _i.img) nvmtl_bpark_put(_backBuf, &_i, _pkey);
     if (!_parent) { nvmtl_vk_image_dying_label(_label.UTF8String); nvmtl_vk_image_destroy(&_i); }
     if (_stTwin.img) nvmtl_vk_image_destroy(&_stTwin);
+    if (_twinTexes) { _twinTexes = nil; }
+    for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) {
+        if (!_twinSurf[i]) continue;
+        if (_twinBuf[i].buf) nvmtl_vk_buffer_destroy(&_twinBuf[i]);
+        CFRelease(_twinSurf[i]); _twinSurf[i] = NULL;
+    }
+    if (_twinBytes) { atomic_fetch_sub(&g_twin_bytes, _twinBytes); _twinBytes = 0; }
     if (_sparseHeap) {   // a sparse texture's pages go back to its heap (the mapped blocks and the mip tail)
         @synchronized (_sparseHeap) {
             for (NSNumber *page in _sparseTiles.allValues) nvmtl_page_free(&_sparseHeap->_pool, page.unsignedIntValue);

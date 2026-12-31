@@ -1552,11 +1552,11 @@ static void nvmtl_vram_tag_set(IOSurfaceRef surf, NSUInteger plane, uint32_t see
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_vram_tag_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+// A writer tags the surface it is writing and clears the tag when the GPU has finished, so a reader in another
+// process can tell a complete surface from one still in flight. WindowServer samples an application's window layers.
+// TWIN-BUSY-BEGIN - tools/test_surface_twin_order.py compiles this block on its own.
 typedef struct { uint32_t magic, done; uint64_t stamp_ns, seq; int32_t pid; uint32_t pad; } nvmtl_busy_tag;
 #define NVMTL_BUSY_MAGIC 0x4255535au
-#define NVMTL_BUSY_WAIT_NS  (10ull * 1000 * 1000)
-#define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
-#define NVMTL_BUSY_POLL_US 100
 static CFStringRef nvmtl_busy_key(NSUInteger plane) { return CFStringCreateWithFormat(NULL, NULL, CFSTR("NVMTLBusyAt:p%lu"), (unsigned long)plane); }
 static int nvmtl_busy_read(IOSurfaceRef surf, NSUInteger plane, nvmtl_busy_tag *out)
 {
@@ -1575,22 +1575,60 @@ static void nvmtl_busy_write(IOSurfaceRef surf, NSUInteger plane, uint64_t seq, 
     CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&t, sizeof t); CFStringRef k = nvmtl_busy_key(plane);
     IOSurfaceSetValue(surf, k, d); CFRelease(k); CFRelease(d);
 }
+// TWIN-BUSY-END
+#define NVMTL_BUSY_STALE_NS (100ull * 1000 * 1000)
+#define NVMTL_BUSY_POLL_US 100
 static int nvmtl_busy_foreign(IOSurfaceRef surf, NSUInteger plane)
 {
     nvmtl_busy_tag t;
     return nvmtl_busy_read(surf, plane, &t) && t.pid != getpid();
 }
+// How long a reader waits for a live writer: NVMTL_SURFACE_BUSY_WAIT_MS, 0..5000, default 500. The old fixed 10 ms
+// was shorter than a frame under load (13 to 90 ms measured), so the reader gave up and sampled a half-written
+// surface. A writer clears its tag when the GPU finishes, so a live writer ends the wait on its own; a writer that
+// dies leaves the tag behind, and only the bound (or the process being gone) ends the wait then.
+#include <errno.h>
+#include <signal.h>
+static uint64_t nvmtl_busy_wait_cap_ns(void)
+{
+    static uint64_t cap;
+    if (!cap) {
+        const char *e = getenv("NVMTL_SURFACE_BUSY_WAIT_MS");
+        long ms = (e && *e) ? atol(e) : 500;
+        if (ms < 0) ms = 0; if (ms > 5000) ms = 5000;
+        cap = (uint64_t)ms * 1000000ull; if (!cap) cap = 1;
+        nvlog("surface busy wait: bound %ld ms (NVMTL_SURFACE_BUSY_WAIT_MS=%s)", ms, e ? e : "unset");
+    }
+    return cap;
+}
+static int nvmtl_writer_alive(int32_t pid)
+{
+    if (pid <= 0) return 0;
+    if (kill(pid, 0) == 0) return 1;
+    return errno == EPERM;
+}
 static void nvmtl_busy_wait(IOSurfaceRef surf, NSUInteger plane)
 {
     nvmtl_busy_tag t;
     if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+    if (!nvmtl_writer_alive(t.pid)) return;
     const uint64_t t0 = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-    if (t.stamp_ns <= t0 && t0 - t.stamp_ns > NVMTL_BUSY_STALE_NS) return;
+    const uint64_t cap = nvmtl_busy_wait_cap_ns();
+    static _Atomic uint64_t next_log;
+    unsigned poll = 0;
     for (;;) {
         usleep(NVMTL_BUSY_POLL_US);
-        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
         const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
-        if (now - t0 > NVMTL_BUSY_WAIT_NS || (t.stamp_ns <= now && now - t.stamp_ns > NVMTL_BUSY_STALE_NS)) return;
+        if (!nvmtl_busy_read(surf, plane, &t) || t.done || t.pid == getpid()) return;
+        if (now - t0 >= cap) {
+            // One line a second however many surfaces give up together.
+            const uint64_t slot = now - (now % 1000000000ull);
+            if (slot >= atomic_load(&next_log) && atomic_exchange(&next_log, slot + 1000000000ull) <= slot)
+                nvlog("surface busy wait: gave up after %.0f ms on surface %u plane %lu (writer pid %d seq %llu); the reader samples it",
+                      (double)cap / 1e6, (unsigned)IOSurfaceGetID(surf), (unsigned long)plane, t.pid, (unsigned long long)t.seq);
+            return;
+        }
+        if (((++poll) & 0x3F) == 0 && !nvmtl_writer_alive(t.pid)) return;
     }
 }
 // Shared family-VRAM imports (nvmtl_import_cache.h). OFF unless NVMTL_SURF_IMPORT_CACHE=1: it is proven by

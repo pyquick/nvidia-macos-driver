@@ -153,6 +153,8 @@ extern id gNVMTLMainDevice;
   uint64_t _cbtSeq, _cbtCreate, _cbtCommit, _cbtWait0; unsigned _cbtND; char _cbtK[40];   // NVMTL_CB_TIME (dev)
   nvmtl_gpu_interval _gpuTiming; BOOL _gpuTimingSeen, _gpuTimingInvalid;
   NSMutableArray *_parts, *_scheduledHandlers;
+  NSMutableArray *_twinPubs;   // twin copies this command buffer published; complete once it completes
+  uint64_t _twinToken;         // identity for the reader's per-command-buffer twin choice
   NSUInteger _nextPart;
   NSUInteger _nextSubmit;
   id _reservation;
@@ -315,6 +317,21 @@ void nvmtl_texture_desc_swizzle(NVMTLTexture *t, MTLTextureDescriptor *d);
 @interface NVMTLCommandBuffer () { @public NSString *_label; uint64_t _rep; } @end
 @interface NVMTLCommandBuffer () { @public NSMutableSet *_stTwins; } @end
 @interface NVMTLTexture () { @public nvk_image _stTwin; BOOL _stTwinTried; BOOL _mipsWritten; } @end
+// Published twins: the writer copies each completed frame of a drawable into one of NVMTL_TWIN_SLOTS global
+// surfaces and tags it complete; a reader in another process (WindowServer) samples a complete copy while the
+// writer is still writing the live surface. The reader claims the copy it samples and releases the claim when its
+// command buffer completes; the writer never picks a claimed slot. Readers ask for twins with the
+// NVMTLSurfaceTwinWant property (the presented drawable is asked for at seal, so its first sample has a copy).
+#define NVMTL_TWIN_SLOTS 4
+@interface NVMTLTexture () { @public
+  IOSurfaceRef _twinSurf[NVMTL_TWIN_SLOTS];
+  nvk_buffer _twinBuf[NVMTL_TWIN_SLOTS];
+  BOOL _twinTried, _twinActive, _isTwin;
+  unsigned _twinNext, _twinSel;
+  unsigned long long _twinBytes;
+  uint64_t _twinCbToken; int _twinCbMode; unsigned _twinCbSel;   // reader: the choice frozen for one command buffer
+  NSMutableArray *_twinTexes;   // reader: wrapped twin textures ([NSNull null] until resolved)
+} @end
 @interface NVMTLDepthStencilState () { @public NSString *_label; } @end
 @interface NVMTLSamplerState () { @public NSString *_label; } @end
 @interface NVMTLComputePipelineState () { @public NSString *_label; } @end
