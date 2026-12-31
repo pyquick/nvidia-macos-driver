@@ -5,6 +5,7 @@
  */
 
 #include "nvmtl_schedule_policy.h"
+#include <crt_externs.h>   // _NSGetArgc/_NSGetArgv: a Chromium/Electron GPU process is named by its own arguments
 
 @interface NVMTLQueueReservation : NSObject { @public __weak NVMTLCommandBuffer *buffer; } @end
 @implementation NVMTLQueueReservation @end
@@ -441,7 +442,16 @@ static int nvmtl_skip_empty_on(void) {
     // NV12 surfaces WindowServer draws captured frames into, so it costs nothing without capture), =2 for every private one,
     // =1 for every surface write, =0 for none.
     static int after = -1;
-    if (after < 0) after = nvmtl_schedule_after_mode(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname());
+    if (after < 0) {
+        int argc = 0; char **argv = NULL;
+#if defined(__APPLE__)
+        { int *ac = _NSGetArgc(); char ***av = _NSGetArgv(); if (ac) argc = *ac; if (av) argv = *av; }
+#endif
+        after = nvmtl_schedule_after_mode_for(getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES"), getprogname(), argc,
+                                              (const char *const *)argv);
+        nvlog("scheduled is reported %s surface writes are published (mode %d, NVMTL_SCHEDULE_AFTER_SURFACE_WRITES=%s)",
+              after ? "after" : "before", after, getenv("NVMTL_SCHEDULE_AFTER_SURFACE_WRITES") ?: "unset");
+    }
     NVMTLTexture *drawable = _present ? (_present->_parent ?: _present) : nil;
     for (NVMTLTexture *s in part->surfaces) {
         if (s == drawable || !after) continue;
