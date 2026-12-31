@@ -62,6 +62,9 @@ i_live = event.find('nvmtl_busy_mark_done(self);')
 check('twin completion is published before the live surface is marked done', 0 <= i_done < i_live)
 check('a reader asks for twins and refuses to mix live and copied frames in one command buffer',
       'NVMTLSurfaceTwinWant' in objs and '_twinCbMode' in objs)
+check('the writer copies only under a reader lease, not for every drawable',
+      re.search(r'if \(!nvmtl_twin_wanted\(r->_surf\)\) return 0;', objs) is not None and
+      'nvmtl_twin_request' not in event)
 
 harness = r'''
 #include <pthread.h>
@@ -213,6 +216,27 @@ int main(void)
     }
     printf("unit %d\n", unit_ok);
 
+    // Copies are made only while a reader has sampled the surface within the lease.
+    int lease_ok = 1;
+    lease_ok &= !nvmtl_twin_lease_live(0, 1000000);
+    lease_ok &= nvmtl_twin_lease_live(1000, 1000);
+    lease_ok &= nvmtl_twin_lease_live(1000, 1000 + NVMTL_TWIN_WANT_LEASE_NS);
+    lease_ok &= !nvmtl_twin_lease_live(1000, 1000 + NVMTL_TWIN_WANT_LEASE_NS + 1);
+    lease_ok &= nvmtl_twin_lease_live(2000, 1000);   // a stamp slightly ahead of this clock is live
+    {
+        IOSurfaceRef s = make_twin();
+        if (!s) { printf("lease surface failed\n"); return 1; }
+        lease_ok &= !nvmtl_twin_wanted(s);           // nothing asked for it yet
+        nvmtl_twin_request(s);                       // a reader sampled it
+        lease_ok &= nvmtl_twin_wanted(s);
+        const uint64_t old = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW) - 2 * NVMTL_TWIN_WANT_LEASE_NS;
+        CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&old, sizeof old);
+        IOSurfaceSetValue(s, CFSTR("NVMTLSurfaceTwinWant"), d); CFRelease(d);
+        lease_ok &= !nvmtl_twin_wanted(s);           // the reader stopped: no more copies
+        CFRelease(s);
+    }
+    printf("lease %d\n", lease_ok);
+
     for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) {
         twin[i] = make_twin();
         if (!twin[i]) { printf("surface %d failed\n", i); return 1; }
@@ -247,6 +271,8 @@ with tempfile.TemporaryDirectory() as d:
     m = re.search(r'unit (\d+)', out)
     check('slot choice: a claimed slot is skipped, all claimed means no publish',
           m is not None and m.group(1) == '1')
+    m = re.search(r'lease (\d+)', out)
+    check('copies happen only under a live reader lease', m is not None and m.group(1) == '1')
     m = re.search(r'twin reads=(\d+) torn=(\d+) mismatched=(\d+)', out)
     ok = m is not None
     check('the twin arm sampled', ok and int(m.group(1)) >= 200, m.group(0) if m else 'no line')

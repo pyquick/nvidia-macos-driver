@@ -1517,8 +1517,9 @@ static BOOL nvmtl_surfin_reader_only(NVMTLTexture *r);
 // completed frame of a drawable into one of NVMTL_TWIN_SLOTS global IOSurfaces ("twins"), tagged complete when its
 // command buffer completes; a reader samples a complete copy. A reader claims the copy it samples and clears the
 // claim at its own command buffer's completion, and a writer never picks a claimed slot, so no copy is overwritten
-// while it is being read. Twins are made on demand (a reader sets NVMTLSurfaceTwinWant on the surface; the presented
-// drawable is asked for at seal, because a copy can only be appended while the command buffer that drew it is open).
+// while it is being read. Copies are made only while a reader has sampled the surface within the last second
+// (nvmtl_twin_request's lease, NVMTLSurfaceTwinWant), so a surface nothing reads costs nothing; the busiest a
+// writer gets is one copy per frame while its window is being composited, which is when the copy is needed.
 // NVMTL_SURFACE_TWIN=0 turns the mechanism off; NVMTL_TWIN_MAX_MB (default 512) caps the twin memory of a process.
 // TWIN-PROTOCOL-BEGIN - tools/test_surface_twin_order.py compiles this block on its own.
 #include <errno.h>
@@ -1577,6 +1578,39 @@ static int nvmtl_twin_best(const uint64_t *seq, unsigned done_mask)
     }
     return best;
 }
+// Copies are not a standing cost: a reader that samples a foreign surface leaves a short lease on it
+// (NVMTLSurfaceTwinWant, a CLOCK_MONOTONIC_RAW stamp both processes read), and the writer copies a frame only while
+// that lease is live. A surface nothing reads, and a window nobody composites, cost nothing.
+#define NVMTL_TWIN_WANT_LEASE_NS 1000000000ull
+static int nvmtl_twin_lease_live(uint64_t stamp, uint64_t now)
+{
+    if (!stamp) return 0;
+    return now < stamp || now - stamp <= NVMTL_TWIN_WANT_LEASE_NS;   // a stamp from another clock, slightly ahead, is live
+}
+static uint64_t nvmtl_twin_want_stamp(IOSurfaceRef surf)
+{
+    uint64_t stamp = 0;
+    if (!surf) return 0;
+    CFTypeRef v = IOSurfaceCopyValue(surf, CFSTR("NVMTLSurfaceTwinWant"));
+    if (v && CFGetTypeID(v) == CFDataGetTypeID() && CFDataGetLength((CFDataRef)v) == (CFIndex)sizeof stamp)
+        memcpy(&stamp, CFDataGetBytePtr((CFDataRef)v), sizeof stamp);
+    if (v) CFRelease(v);
+    return stamp;
+}
+// Called by the reader when it samples the surface; the write is skipped while the lease is already comfortably live.
+static void nvmtl_twin_request(IOSurfaceRef surf)
+{
+    if (!surf) return;
+    const uint64_t now = clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW);
+    const uint64_t have = nvmtl_twin_want_stamp(surf);
+    if (nvmtl_twin_lease_live(have, now) && now - have < NVMTL_TWIN_WANT_LEASE_NS / 4) return;
+    CFDataRef d = CFDataCreate(NULL, (const UInt8 *)&now, sizeof now);
+    if (d) { IOSurfaceSetValue(surf, CFSTR("NVMTLSurfaceTwinWant"), d); CFRelease(d); }
+}
+static int nvmtl_twin_wanted(IOSurfaceRef surf)
+{
+    return nvmtl_twin_lease_live(nvmtl_twin_want_stamp(surf), clock_gettime_nsec_np(CLOCK_MONOTONIC_RAW));
+}
 // TWIN-PROTOCOL-END
 static int nvmtl_twin_on(void)
 {
@@ -1589,21 +1623,6 @@ static unsigned long long nvmtl_twin_budget(void)
     static unsigned long long b;
     if (!b) { const char *e = getenv("NVMTL_TWIN_MAX_MB"); unsigned long long mb = (e && *e) ? strtoull(e, NULL, 0) : 512; b = (mb ? mb : 512) << 20; }
     return b;
-}
-static void nvmtl_twin_request(IOSurfaceRef surf)
-{
-    if (!surf) return;
-    CFTypeRef v = IOSurfaceCopyValue(surf, CFSTR("NVMTLSurfaceTwinWant"));
-    if (v) { CFRelease(v); return; }
-    CFDataRef one = CFDataCreate(NULL, (const UInt8 *)"1", 1);
-    if (one) { IOSurfaceSetValue(surf, CFSTR("NVMTLSurfaceTwinWant"), one); CFRelease(one); }
-}
-static int nvmtl_twin_wanted(IOSurfaceRef surf)
-{
-    if (!surf) return 0;
-    CFTypeRef v = IOSurfaceCopyValue(surf, CFSTR("NVMTLSurfaceTwinWant"));
-    if (v) { CFRelease(v); return 1; }
-    return 0;
 }
 static _Atomic unsigned long long g_twin_bytes;
 static int nvmtl_twin_writer_ok(NVMTLTexture *r)
@@ -1671,7 +1690,7 @@ static int nvmtl_twin_ensure(NVMTLTexture *r)
 static int nvmtl_twin_encode(NVMTLTexture *r, nvk_cmdbuf *c, unsigned long long *seq, unsigned *slot_out)
 {
     if (!c || c->in_rp || !nvmtl_twin_writer_ok(r)) return 0;
-    if (!r->_twinSurf[0] && !nvmtl_twin_wanted(r->_surf)) return 0;   // no reader has asked for this surface yet
+    if (!nvmtl_twin_wanted(r->_surf)) return 0;   // no reader has sampled this surface lately: nothing to copy for
     if (!nvmtl_twin_ensure(r)) return 0;
     unsigned claimed = 0;
     for (int i = 0; i < NVMTL_TWIN_SLOTS; i++) if (nvmtl_twin_claimed(r->_twinSurf[i])) claimed |= 1u << i;
@@ -1743,7 +1762,8 @@ static int nvmtl_twin_select(NVMTLCommandBuffer *cb, NVMTLTexture *r)
     r->_twinCbToken = token; r->_twinCbMode = 2; r->_twinActive = NO;
     nvmtl_busy_tag t;
     if (!nvmtl_busy_read(r->_surf, 0, &t) || t.pid == getpid()) return -1;   // our own write, or no writer tag: live
-    nvmtl_twin_request(r->_surf);   // ask even when the writer is complete now: a sealed frame cannot carry a copy
+    // The writer copies only while a reader samples the surface: this sample renews that lease.
+    nvmtl_twin_request(r->_surf);
     if (!r->_twinTexes) r->_twinTexes = [NSMutableArray new];
     unsigned found = 0, done = 0; uint64_t seq[NVMTL_TWIN_SLOTS] = {0};
     for (int slot = 0; slot < NVMTL_TWIN_SLOTS; slot++) {

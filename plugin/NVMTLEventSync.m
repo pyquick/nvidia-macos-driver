@@ -458,11 +458,10 @@ static int nvmtl_skip_empty_on(void) {
         NVMTLTexture *r = s->_parent ? s->_parent : s;
         if (after == 1 || (r->_surf && !r->_vramOn && (after != 3 || IOSurfaceGetPlaneCount(r->_surf) > 1))) _scheduleAfterPublish = YES;
     }
-    // The presented drawable is what a reader samples next, and a copy can only be appended while this command
-    // buffer is open: ask for its twins now. Other surfaces are asked for by the reader on first use.
+    // A copy can only be appended while this command buffer is open, so a surface a reader is currently sampling gets
+    // its copies here. The reader's lease (NVMTLSurfaceTwinWant) is what makes a surface eligible; a drawable nobody
+    // composites is not copied.
     for (NVMTLTexture *ts in part->surfaces) {
-        NVMTLTexture *r = ts->_parent ? ts->_parent : ts;
-        if (drawable && r == drawable && r->_surf) nvmtl_twin_request(r->_surf);
         unsigned long long tseq = 0; unsigned tslot = 0;
         if (nvmtl_twin_encode(ts, &part->commands, &tseq, &tslot)) {
             if (!_twinPubs) _twinPubs = [NSMutableArray new];
