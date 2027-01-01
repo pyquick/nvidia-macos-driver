@@ -2104,6 +2104,31 @@ void NVRMNVDAFramebuffer::surroundCheck()
         master->notifyConnectionChanged(500);
     }
 }
+// NVIDIA's NVD:0000 placeholder: a single 128-byte block with the manufacturer and product fields zeroed. The GPU can
+// report it for a display that never moved, for a while after a system sleep.
+static bool nvrmEdidDefault(const NvU8 *bytes, NvU32 size)
+{
+    return size == 128 && bytes[8] == 0x3a && bytes[9] == 0xc4 && !bytes[10] && !bytes[11];
+}
+
+// A display known from before the sleep came back carrying that placeholder: put back the EDID that was validated for it,
+// or NVKMS and IODisplay re-register the panel as a different monitor (its name, size and modes become the placeholder's).
+// Only a display connected under the same handle whose saved EDID still passes every check is rewritten; a monitor that
+// really was swapped reports its own EDID and is never touched.
+static bool nvrmRestoreDisplayEdid(const struct nvrm_dpy_rec &saved,
+                                   struct NvKmsKapiDynamicDisplayParams *current)
+{
+    if (!current->connected || current->handle != saved.handle ||
+        saved.edidSize > sizeof current->edid.buffer ||
+        !nvrmEdidDefault(current->edid.buffer, current->edid.bufferSize) ||
+        !nvrmEdidValid(saved.edid, saved.edidSize) || nvrmEdidDefault(saved.edid, saved.edidSize)) return false;
+    nvu_zero(current->edid.buffer, sizeof current->edid.buffer);
+    nvu_copy(current->edid.buffer, saved.edid, saved.edidSize);
+    current->edid.bufferSize = (NvU16)saved.edidSize;
+    current->overrideEdid = NV_TRUE;
+    return true;
+}
+
 void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
 {
     NVRMNVDAFramebuffer *me = gFB;
@@ -2130,6 +2155,15 @@ void NVRMNVDAFramebuffer::hotplugFire(thread_call_param_t, thread_call_param_t)
             // that was seen disconnected and is connected again gets its head lit with the same full mode set the
             // display-wake path uses (reflip). Only on that transition, so other display events cause no modeset.
             if (!dynOk) continue;
+            // A display seen here before the sleep can come back with NVIDIA's NVD:0000 placeholder; restore the EDID it
+            // was validated with, and ask NVKMS again so the restored EDID is the one the rest of this path works on (and
+            // the placeholder never reaches the "different monitor" test below).
+            if (nvrmRestoreDisplayEdid(gDpy[kdpy], dd)) {
+                const bool restored = me->fKms->getDynamicDisplayInfo(me->fDev, dd) && dd->connected;
+                FBLOG("display 0x%x: restored %u-byte EDID after NVIDIA fallback -> %s",
+                      handles[i], (unsigned)dd->edid.bufferSize, restored ? "ok" : "not ready");
+                if (!restored) continue;
+            }
             gDpy[kdpy].connected = dd->connected ? NV_TRUE : NV_FALSE;
             bool audioTypeChanged = false;
             if (dd->connected && kdpy >= 0) {

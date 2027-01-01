@@ -28,6 +28,7 @@ extern "C" void nv_xnu_power_refresh(void);   // nv_xnu_power.cpp
 #include <IOKit/IOPlatformExpert.h>
 #include <IOKit/acpi/IOACPIPlatformDevice.h>
 #include <IOKit/IOBufferMemoryDescriptor.h>
+#include <IOKit/pwr_mgt/RootDomain.h>
 #include <IOKit/IOMapper.h>
 #include <mach/mach_time.h>
 #include <kern/sched_prim.h>
@@ -111,6 +112,20 @@ extern "C" void *nvkms_xnu_kapi_table(void);
 extern "C" NvU64 nv_xnu_phys_for_kernel_va(const void *va);
 class NVRMDisplay : public IOService { OSDeclareDefaultStructors(NVRMDisplay) };
 OSDefineMetaClassAndStructors(NVRMDisplay, IOService)
+// What the ACPI display MUX said before system sleep, so the wake can tell an untouched panel from one the firmware has
+// moved back to the integrated GPU. Both device pointers are retained from the save until the restore (or free()).
+struct S3PanelState {
+    IOACPIPlatformDevice *gpuAcpi = nullptr;
+    IOACPIPlatformDevice *muxDevice = nullptr;
+    UInt32 muxPad = 0;
+    UInt32 resetPad = 0;
+    UInt32 mode = 0;
+    UInt32 route = 0;
+    UInt32 reset = 0;
+    bool hasMuxPad = false;
+    bool hasResetPad = false;
+    bool hasResetMethod = false;
+};
 #define NVRM_MAX_HEADS 4
 static IOService *gDisplayNub0;
 static void nvrm_display_publish(IOService *provider, NvU32 gpuId)
@@ -205,12 +220,18 @@ private:
         UInt32 bar[6]; UInt16 cmd;
         IOPCIDevice *rp; UInt32 rpWin[6]; UInt16 rpCmd;   // root port 0x18..0x2c and command
     } fPciSave = {};
-    void gpuSuspend();
+    void gpuSuspend(bool s3 = false);
     void gpuResume();
     void rtd3Arm();   // opt-in D3cold (nvrtd3=1): kexts/NVRM/nv_rtd3.cpp
     void pciSaveForSleep();
     bool pciRestoreAfterWake();
     bool gpuAnswers();
+    // System-sleep display recovery (opt-in nvrms3fix=1): the ACPI display MUX state saved before S3 and put back after.
+    S3PanelState fS3PanelState;
+    bool nvrmS3FixEnabled() const;
+    IOACPIPlatformDevice *findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi);
+    void saveS3PanelState();
+    void restoreS3PanelState();
     void notifyFramebuffers(uintptr_t state);
     IOPCIDevice *fPCI = NULL;
     nv_state_t   fNv = {};
@@ -2331,6 +2352,8 @@ void NVRM::publishBarFacts()
 
 void NVRM::free()
 {
+    OSSafeReleaseNULL(fS3PanelState.gpuAcpi);    // saved for a wake that never had to put the panel back
+    OSSafeReleaseNULL(fS3PanelState.muxDevice);
     nv_xnu_iommu_report();
     if (fMapper) { fMapper->release(); fMapper = nullptr; }
     fNv.dma_dev = nullptr;
@@ -2345,20 +2368,203 @@ IOReturn NVRM::setPowerState(unsigned long ordinal, IOService *device)
 {
     nv_xnu_power_refresh();        // a wake can be a change of power source; this runs before the firmware asks
     const SInt32 pm = OSAddAtomic(0, &fGpuPm);
-    if (ordinal == 0 && pm == kGpuPmRunning && fAdapter) gpuSuspend();
+    if (ordinal == 0 && pm == kGpuPmRunning && fAdapter) gpuSuspend(true);
     else if (ordinal != 0 && pm == kGpuPmSuspended) { nv_rtd3_before_system_resume(); gpuResume(); }
     else LOG("power: setPowerState %lu (gpu %s, adapter %s) - nothing to do", ordinal,
              pm == kGpuPmRunning ? "running" : pm == kGpuPmSuspended ? "suspended" : "lost", fAdapter ? "up" : "down");
     return kIOPMAckImplied;
 }
 
+// System-sleep display recovery, opt-in through nvrms3fix=1. A laptop in discrete mode can have its ACPI display MUX
+// reset to the integrated GPU while the slot is unpowered, and the built-in panel then stays dark after wake; the MUX is
+// only ever put back the way it was found before the sleep, never switched, so a machine whose panel was already on the
+// integrated GPU is left alone. The nodes are found from the GPU's own ACPI path (AppleACPIPCI publishes it as
+// "acpi-path"), so no board is special-cased. Desktops and dGPU-only laptops have no such node and skip this cleanly.
+static IOReturn s3PanelMethod(IOACPIPlatformDevice *dev, const char *method,
+                              UInt32 argument, UInt32 *result)
+{
+    OSObject *parameter = OSNumber::withNumber(argument, 32);
+    if (!parameter) return kIOReturnNoMemory;
+    IOReturn status = result ? dev->evaluateInteger(method, result, &parameter, 1)
+                             : dev->evaluateObject(method, nullptr, &parameter, 1);
+    parameter->release();
+    return status;
+}
+
+static bool s3HasMuxMethods(IOACPIPlatformDevice *dev)
+{
+    return dev && dev->validateObject("MXDM") == kIOReturnSuccess &&
+                dev->validateObject("MXDS") == kIOReturnSuccess;
+}
+
+// nvrmloqs3 is the switch the first, single-machine version of this used; both names mean the same thing.
+bool NVRM::nvrmS3FixEnabled() const
+{
+    UInt32 enabled = 0;
+    const bool hasArg = (PE_parse_boot_argn("nvrms3fix", &enabled, sizeof enabled) && enabled == 1) ||
+                        (PE_parse_boot_argn("nvrmloqs3", &enabled, sizeof enabled) && enabled == 1);
+    if (!hasArg || !fPCI || fPCI->configRead16(0x00) != 0x10de) return false;
+    // A machine that powers through sleep as deep idle (S0ix) never enters S3, so its panel route never changes.
+    auto root = getPMRootDomain();
+    return root && root->getProperty("IOPMDeepIdleSupported") != kOSBooleanTrue;
+}
+
+// The eDP MUX: a child ACPI node of the GPU exposing MXDM/MXDS, preferring the one whose _ADR marks it as the internal
+// panel (ACPI encodes 0x0400 there); some firmware puts the methods on the GPU node itself. Returns a retained node in
+// *outGpuAcpi for the DMMP/DLRP pad reads when asked, otherwise releases it.
+IOACPIPlatformDevice *NVRM::findPanelMuxDevice(IOACPIPlatformDevice **outGpuAcpi)
+{
+    if (outGpuAcpi) *outGpuAcpi = nullptr;
+    if (!fPCI) return nullptr;
+
+    OSObject *pathObject = fPCI->copyProperty("acpi-path");
+    OSString *path = OSDynamicCast(OSString, pathObject);
+    IORegistryEntry *gpuEntry = (path && path->getCStringNoCopy())
+        ? IORegistryEntry::fromPath(path->getCStringNoCopy())
+        : nullptr;
+    OSSafeReleaseNULL(pathObject);
+
+    IOACPIPlatformDevice *gpuAcpi = OSDynamicCast(IOACPIPlatformDevice, gpuEntry);
+    if (!gpuAcpi) { OSSafeReleaseNULL(gpuEntry); return nullptr; }
+
+    IOACPIPlatformDevice *bestMux = nullptr;
+    if (const IORegistryPlane *acpiPlane = IORegistryEntry::getPlane("IOACPIPlane")) {
+        if (OSIterator *children = gpuAcpi->getChildIterator(acpiPlane)) {
+            while (IORegistryEntry *childEntry = OSDynamicCast(IORegistryEntry, children->getNextObject())) {
+                IOACPIPlatformDevice *child = OSDynamicCast(IOACPIPlatformDevice, childEntry);
+                if (!s3HasMuxMethods(child)) continue;
+                UInt64 adr = 0;
+                const bool isInternalPanel = child->evaluateInteger("_ADR", &adr) == kIOReturnSuccess &&
+                                             ((adr & 0x0f00ULL) == 0x0400ULL);
+                if (!bestMux || isInternalPanel) {
+                    OSSafeReleaseNULL(bestMux);
+                    child->retain();
+                    bestMux = child;
+                    if (isInternalPanel) break;
+                }
+            }
+            children->release();
+        }
+    }
+    if (!bestMux && s3HasMuxMethods(gpuAcpi)) { gpuAcpi->retain(); bestMux = gpuAcpi; }
+
+    if (outGpuAcpi) *outGpuAcpi = gpuAcpi; else gpuAcpi->release();
+    return bestMux;
+}
+
+void NVRM::saveS3PanelState()
+{
+    OSSafeReleaseNULL(fS3PanelState.muxDevice);
+    OSSafeReleaseNULL(fS3PanelState.gpuAcpi);
+    fS3PanelState = {};
+    if (!nvrmS3FixEnabled()) return;
+
+    IOACPIPlatformDevice *gpuAcpi = nullptr;
+    IOACPIPlatformDevice *mux = findPanelMuxDevice(&gpuAcpi);
+    if (!mux) {
+        OSSafeReleaseNULL(gpuAcpi);
+        LOG("S3 wake: no ACPI eDP MUX found (dGPU-only / desktop mode)");
+        return;
+    }
+
+    S3PanelState state;
+    // The OEM pad identifiers say which GPIO drives the switch and the link reset. Read through DMMP/DLRP when the node
+    // offers them; a node that answers 0 is not describing a configured pad and must not be acted on.
+    if (gpuAcpi && gpuAcpi->validateObject("DMMP") == kIOReturnSuccess) {
+        if (gpuAcpi->evaluateInteger("DMMP", &state.muxPad) == kIOReturnSuccess && state.muxPad != 0) state.hasMuxPad = true;
+        else { OSSafeReleaseNULL(gpuAcpi); mux->release(); return; }
+    }
+    if (gpuAcpi && gpuAcpi->validateObject("DLRP") == kIOReturnSuccess &&
+        gpuAcpi->evaluateInteger("DLRP", &state.resetPad) == kIOReturnSuccess && state.resetPad != 0) {
+        state.hasResetPad = true;
+    }
+    if (s3PanelMethod(mux, "MXDM", 0, &state.mode) != kIOReturnSuccess ||
+        s3PanelMethod(mux, "MXDS", 0, &state.route) != kIOReturnSuccess) {
+        OSSafeReleaseNULL(gpuAcpi);
+        mux->release();
+        return;
+    }
+    // LRST releases the panel link. A separate reset pad is what tells it apart from the MUX pad; without one the two are
+    // the same GPIO, and a value read while the panel is up says nothing about the link.
+    if ((!state.hasResetPad || !state.hasMuxPad || state.resetPad != state.muxPad) &&
+        mux->validateObject("LRST") == kIOReturnSuccess &&
+        s3PanelMethod(mux, "LRST", 0, &state.reset) == kIOReturnSuccess && state.reset <= 2) {
+        state.hasResetMethod = true;
+    }
+    state.gpuAcpi = gpuAcpi;
+    state.muxDevice = mux;
+    fS3PanelState = state;
+    LOG("S3 eDP before sleep: mode %u route %u reset %u", fS3PanelState.mode,
+        fS3PanelState.route, fS3PanelState.reset);
+}
+
+// Mode 2 is discrete-only and route 2 is the internal panel on the NVIDIA GPU: the state the panel was in before the
+// sleep. Only that combination is restored, and only while the MUX still reports the same mode and pads, so a panel that
+// was on the integrated GPU, or a machine whose firmware changed the setup in between, is never written to.
+void NVRM::restoreS3PanelState()
+{
+    const S3PanelState saved = fS3PanelState;
+    fS3PanelState = {};
+    IOACPIPlatformDevice *gpuAcpi = saved.gpuAcpi;
+    IOACPIPlatformDevice *mux = saved.muxDevice;
+    if (!mux) { OSSafeReleaseNULL(gpuAcpi); return; }
+
+    if (saved.mode == 2 && saved.route == 2) {
+        UInt32 curMode = 0, curRoute = 0, curMuxPad = 0, curResetPad = 0;
+        bool muxPadOk = true;
+        if (saved.hasMuxPad) {
+            muxPadOk = gpuAcpi && gpuAcpi->evaluateInteger("DMMP", &curMuxPad) == kIOReturnSuccess &&
+                       curMuxPad == saved.muxPad;
+        }
+        bool resetPadOk = true;
+        if (saved.hasResetPad) {
+            resetPadOk = gpuAcpi && gpuAcpi->evaluateInteger("DLRP", &curResetPad) == kIOReturnSuccess &&
+                         curResetPad == saved.resetPad && (!saved.hasMuxPad || curResetPad != curMuxPad);
+        }
+        if (muxPadOk &&
+            s3PanelMethod(mux, "MXDM", 0, &curMode) == kIOReturnSuccess &&
+            s3PanelMethod(mux, "MXDS", 0, &curRoute) == kIOReturnSuccess &&
+            curMode == saved.mode) {
+            UInt32 curReset = 0;
+            if (saved.hasResetMethod) (void)s3PanelMethod(mux, "LRST", 0, &curReset);
+            LOG("S3 eDP after wake: mode %u route %u reset %u", curMode, curRoute, curReset);
+
+            // The firmware routed the panel back to the integrated GPU: put it back on the NVIDIA GPU. Boards spell the
+            // discrete-select argument differently, so try the known values and keep the one that reads back as route 2.
+            if (curRoute == 1) {
+                static constexpr UInt32 candidates[] = {0x11, 0x12, 2};
+                IOReturn lastStatus = kIOReturnSuccess;
+                for (UInt32 arg : candidates) {
+                    UInt32 out = 0;
+                    lastStatus = s3PanelMethod(mux, "MXDS", arg, &out);
+                    curRoute = 0;
+                    if (lastStatus == kIOReturnSuccess) (void)s3PanelMethod(mux, "MXDS", 0, &curRoute);
+                    if (curRoute == 2) break;
+                }
+                LOG("S3 eDP discrete route restore: 0x%x, route %u", lastStatus, curRoute);
+            }
+            // A link held released before the sleep must be released again (a reset asserted while the panel was up is
+            // part of its ordinary power-down and is left alone).
+            if (curRoute == 2 && resetPadOk && saved.hasResetMethod && saved.reset == 2 && curReset == 1) {
+                const IOReturn status = s3PanelMethod(mux, "LRST", saved.reset, nullptr);
+                UInt32 restored = 0;
+                if (status == kIOReturnSuccess) (void)s3PanelMethod(mux, "LRST", 0, &restored);
+                LOG("S3 eDP link reset state restore: 0x%x, state %u", status, restored);
+            }
+        }
+    }
+    OSSafeReleaseNULL(gpuAcpi);
+    mux->release();
+}
+
 // Linux order (nvidia_suspend): NVKMS first, while the GPU still serves the core channel, then RM standby. RM saves
 // what it must keep from VRAM to system memory and unloads GSP-RM; the GPU then loses power with the slot.
-void NVRM::gpuSuspend()
+void NVRM::gpuSuspend(bool s3)
 {
     uint64_t t0 = mach_absolute_time();
     fPmCycles++;
     nvrm_power_suspend();
+    if (s3) saveS3PanelState();   // before RM standby: the panel's route must be read while its ACPI node is still reachable
     OSCompareAndSwap(kGpuPmRunning, kGpuPmSuspended, &fGpuPm);
     setProperty("nvrm-pm", "suspended");
     LOG("sleep #%u: suspending the GPU (NVKMS, then RM standby)", fPmCycles);
@@ -2388,6 +2594,16 @@ void NVRM::gpuResume()
     LOG("wake #%u: resuming the GPU", fPmCycles);
     nv_xnu_pm_take();
     bool ok = pciRestoreAfterWake() && gpuAnswers();
+    // A slot that lost power in S3 can need longer than the PCIe link's own training before it answers: retry the same
+    // restore, which writes only what still differs, instead of declaring the GPU lost on the first miss (nvrms3fix=1).
+    if (!ok && nvrmS3FixEnabled()) {
+        for (unsigned attempt = 1; attempt <= 10 && !ok; attempt++) {
+            IOSleep(50);
+            ok = pciRestoreAfterWake() && gpuAnswers();
+        }
+        if (ok) LOG("S3 wake: GPU recovered after PCIe link settle delay");
+    }
+    if (ok) restoreS3PanelState();   // no-op when nothing was saved (runtime wake, nvrms3fix off, no MUX)
     if (ok) enableAspmL1();   // the link comes back with whatever IOPCIFamily restored
     if (fIntSrc) fIntSrc->enable();
     NV_STATUS st = ok ? rm_power_management(NULL, &fNv, NV_PM_ACTION_RESUME) : NV_ERR_GPU_IS_LOST;

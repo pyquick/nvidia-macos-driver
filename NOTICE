@@ -69,6 +69,13 @@ kexts/NVRM   BAR1 placement is clipped to the range IOKit can describe and the a
              PCI write (nvrm_bar_limits.h, placeLargeBar1). Community contribution: pull requests #431 (GeekAudio)
              and #473 (Giraffe12311), based on the bar-preflight experiment by yuanjing-hash.
 
+kexts/NVRM, kexts/NVRMFB
+             System-sleep display recovery (boot argument nvrms3fix=1): the ACPI display MUX state is read before S3 and
+             put back on wake, the PCIe restore is retried while the link settles, and NVRMFB replaces NVIDIA's NVD:0000
+             placeholder EDID with the one validated before the sleep. Adapted from xnpty/S3-eDP-Wake-Fix, commit
+             de9a9244deb974b19242d812a4dd33af8b92932e (PolyForm Noncommercial 1.0.0, the terms in this project's LICENSE),
+             which patches an earlier revision of this driver.
+
 Community ideas  The shared family-VRAM import cache and the browser surface-publication default follow ideas first
              published by mickys (https://github.com/mickys/nvidia-macos-driver, PolyForm Noncommercial 1.0.0) and
              proposed to this project by GeekAudio in pull requests 463 and 481. The code here is NullMoth's own.
